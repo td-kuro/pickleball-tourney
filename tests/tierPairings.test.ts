@@ -35,6 +35,7 @@ import {
   type TierContext,
   type TierResult,
 } from '../src/utils/tierSession';
+import { referenceBestCost } from './tierReference';
 import { seededRandom } from './helpers';
 
 // --- fixtures ------------------------------------------------------------------
@@ -110,68 +111,7 @@ function bruteForceMaxMatches(a: number, b: number, c: number, courts: number): 
 // Independent reference for the arrangement objective: every grouping into
 // courts and every team split, scored with the documented cost tuple.
 function bruteForceBestCost(tiers: PlayerTier[], history: PairHistory): ArrangementCost | null {
-  const strength = { A: 3, B: 2, C: 1 };
-  const n = tiers.length;
-  let best: ArrangementCost | null = null;
-  const less = (x: number[], y: number[]) => {
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i];
-    return false;
-  };
-  const mixing = (q: number[]) => {
-    const t = q.map((i) => tiers[i]);
-    return t.some((x) => x !== 'B') ? t.filter((x) => x === 'B').length : 0;
-  };
-  const courtBest = (q: number[]): number[] | null => {
-    if (!isValidTierMix(q.map((i) => tiers[i]))) return null;
-    let out: number[] | null = null;
-    for (const [w, x, y, z] of [
-      [q[0], q[1], q[2], q[3]],
-      [q[0], q[2], q[1], q[3]],
-      [q[0], q[3], q[1], q[2]],
-    ]) {
-      let opp = 0;
-      let oppLast = 0;
-      for (const i of [w, x]) for (const j of [y, z]) {
-        opp += history.opponent(i, j) ** 2;
-        oppLast += history.opponentLast(i, j) ? 1 : 0;
-      }
-      const cost = [
-        history.partner(w, x) ** 2 + history.partner(y, z) ** 2,
-        (history.partnerLast(w, x) ? 1 : 0) + (history.partnerLast(y, z) ? 1 : 0),
-        opp,
-        oppLast,
-        // same-tier composition, then Tier B lean (neutral here: each B on
-        // an A or C court is 1 away from the all-B side), then balance.
-        mixing(q),
-        mixing(q),
-        Math.abs(strength[tiers[w]] + strength[tiers[x]] - strength[tiers[y]] - strength[tiers[z]]),
-      ];
-      if (!out || less(cost, out)) out = cost;
-    }
-    return out;
-  };
-  const rec = (remaining: number[], total: number[]) => {
-    if (remaining.length === 0) {
-      if (!best || less(total, best)) best = total;
-      return;
-    }
-    const [first, ...rest] = remaining;
-    for (let i = 0; i < rest.length; i++)
-      for (let j = i + 1; j < rest.length; j++)
-        for (let l = j + 1; l < rest.length; l++) {
-          const cost = courtBest([first, rest[i], rest[j], rest[l]]);
-          if (!cost) continue;
-          rec(
-            rest.filter((_, idx) => idx !== i && idx !== j && idx !== l),
-            total.map((v, idx) => v + cost[idx]),
-          );
-        }
-  };
-  rec(
-    Array.from({ length: n }, (_, i) => i),
-    [0, 0, 0, 0, 0, 0, 0],
-  );
-  return best;
+  return referenceBestCost(tiers, history);
 }
 
 function randomHistory(n: number, rng: () => number): PairHistory {
@@ -332,10 +272,22 @@ describe('Scenario D: partner and opponent rotation', () => {
     let session = sessionWith(players, 6, ctx);
     for (let r = 0; r < 10; r++) session = playRound(session, ctx);
     const stats = computeTierStats(players, completed(session));
+    const tierOf = new Map(players.map((p) => [p.id, p.tier]));
     let repeats = 0;
-    for (const s of stats.values()) repeats += Object.values(s.partnerHistory).reduce((sum, n) => sum + (n - 1), 0);
-    // 10 rounds × 12 partnerships = 120; each repeat is counted from both sides.
-    assert.ok(repeats / 2 <= 2, `partner repeats: ${repeats / 2}`);
+    for (const s of stats.values()) {
+      repeats += Object.values(s.partnerHistory).reduce((sum, n) => sum + (n - 1), 0);
+      // Strict same-tier priority: partners come from the player's own tier
+      // until it runs out, so each player repeats a same-tier partner only
+      // after (nearly) every same-tier peer has partnered them.
+      const peers = players.filter((p) => p.id !== s.playerId && p.tier === tierOf.get(s.playerId)).length;
+      const same = Object.entries(s.partnerHistory).filter(([id]) => tierOf.get(id) === tierOf.get(s.playerId));
+      const games = same.reduce((n, [, c]) => n + c, 0);
+      assert.ok(same.length >= Math.min(peers, games) - 1, `${s.playerId}: ${same.length} same-tier partners from ${games} games (${peers} peers)`);
+    }
+    // 10 rounds × 12 partnerships = 120; each repeat is counted from both
+    // sides. The 8 A players have only 7 same-tier partners each, so a few
+    // repeats are the price of not mixing tiers early.
+    assert.ok(repeats / 2 <= 6, `partner repeats: ${repeats / 2}`);
   });
 
   it('randomises between equally good arrangements', () => {

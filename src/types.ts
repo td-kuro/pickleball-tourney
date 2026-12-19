@@ -1318,6 +1318,10 @@ export interface TierArrangementInfo {
   // No Bye players resting because the organiser chose to generate anyway
   // when their exemptions could not all be honoured.
   exemptionOverrideIds?: string[];
+  // Tiers whose same-tier novelty was exhausted when this round was
+  // generated (see sameTierNovelty in tierPairings.ts): only then may
+  // automatic rounds mix that tier beyond what court count requires.
+  exhaustedTiers?: PlayerTier[];
 }
 
 export interface TierSettings {
@@ -1395,6 +1399,12 @@ export interface TierPlayerStats {
   opponentHistory: Record<string, number>;
   lastPartnerRound: Record<string, number>;
   lastOpponentRound: Record<string, number>;
+  // Historical tier encounters: completed games with a partner / against an
+  // opponent of each tier, using the tiers that applied when it was played
+  // (the round's playerTiers snapshot). Same-tier novelty is judged on the
+  // pair histories above with current tiers, so a tier change keeps history.
+  partnerTierCounts: Record<PlayerTier, number>;
+  opponentTierCounts: Record<PlayerTier, number>;
 }
 
 // One player's line on the Tier-Based Pairings leaderboard, derived from

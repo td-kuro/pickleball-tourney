@@ -32,6 +32,7 @@ import {
   startTierSession,
   swapTierPlayers,
 } from '../src/utils/tierSession';
+import { referenceBestCost } from './tierReference';
 import { seededRandom } from './helpers';
 
 const FAST = { timeBudgetMs: 15, restarts: 8 };
@@ -61,56 +62,9 @@ function bruteForceMaxWithFloor(a: number, b: number, c: number, courts: number,
   return best;
 }
 
-// Arrangement reference with the full 7-level cost, including Tier B lean.
+// Arrangement reference with the full 14-level cost, including Tier B lean (tests/tierReference.ts).
 function bruteForceCost(tiers: PlayerTier[], lean: number[], history: PairHistory): ArrangementCost | null {
-  const strength = (i: number) => ({ A: 3, B: 2, C: 1 })[tiers[i]] + (tiers[i] === 'B' ? lean[i] / 2 : 0);
-  let best: number[] | null = null;
-  const less = (x: number[], y: number[]) => {
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i];
-    return false;
-  };
-  const courtBest = (q: number[]): number[] | null => {
-    const t = q.map((i) => tiers[i]);
-    if (!isValidTierMix(t)) return null;
-    const side = t.includes('A') ? 1 : t.includes('C') ? -1 : 0;
-    const mix = side === 0 ? 0 : t.filter((x) => x === 'B').length;
-    const leanCost = q.filter((i) => tiers[i] === 'B').reduce((n, i) => n + (lean[i] - side) ** 2, 0);
-    let out: number[] | null = null;
-    for (const [w, x, y, z] of [[q[0], q[1], q[2], q[3]], [q[0], q[2], q[1], q[3]], [q[0], q[3], q[1], q[2]]]) {
-      let opp = 0;
-      let oppLast = 0;
-      for (const i of [w, x]) for (const j of [y, z]) {
-        opp += history.opponent(i, j) ** 2;
-        oppLast += history.opponentLast(i, j) ? 1 : 0;
-      }
-      const cost = [
-        history.partner(w, x) ** 2 + history.partner(y, z) ** 2,
-        (history.partnerLast(w, x) ? 1 : 0) + (history.partnerLast(y, z) ? 1 : 0),
-        opp,
-        oppLast,
-        mix,
-        leanCost,
-        Math.abs(strength(w) + strength(x) - strength(y) - strength(z)),
-      ];
-      if (!out || less(cost, out)) out = cost;
-    }
-    return out;
-  };
-  const rec = (remaining: number[], total: number[]) => {
-    if (remaining.length === 0) {
-      if (!best || less(total, best)) best = total;
-      return;
-    }
-    const [first, ...rest] = remaining;
-    for (let i = 0; i < rest.length; i++)
-      for (let j = i + 1; j < rest.length; j++)
-        for (let l = j + 1; l < rest.length; l++) {
-          const cost = courtBest([first, rest[i], rest[j], rest[l]]);
-          if (cost) rec(rest.filter((_, k) => k !== i && k !== j && k !== l), total.map((v, k) => v + cost[k]));
-        }
-  };
-  rec(tiers.map((_, i) => i), [0, 0, 0, 0, 0, 0, 0]);
-  return best;
+  return referenceBestCost(tiers, history, lean);
 }
 
 function randomHistory(n: number, rng: () => number, density: number): PairHistory {
