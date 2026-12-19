@@ -7,6 +7,7 @@ import type { PlayerTier, TierPlayer, TierRound, TierScoreMode, TierSession } fr
 import { noByeFeasibility } from '../src/utils/tierExemptions';
 import {
   arrangeMatches,
+  COST,
   computeTierStats,
   generateTierRound,
   isValidTierMix,
@@ -239,7 +240,7 @@ describe('Group B: Tier B performance', () => {
         const courtOf = (id: string) => result.courts.find((q) => q.map((i) => ids[i]).includes(id))!.map((i) => ids[i]);
         assert.ok(courtOf('Bhi').includes('A1'), `${method} seed ${seed}`);
         assert.ok(courtOf('Blo').includes('C1'), `${method} seed ${seed}`);
-        assert.equal(result.cost[12], 0, 'lean cost (level 12) is zero when everyone is on their side');
+        assert.equal(result.cost[COST.B_PERFORMANCE], 0, 'performance cost is zero when everyone is on their side');
       }
     }
   });
@@ -385,7 +386,7 @@ describe('Group B: Tier B performance', () => {
     const s = start(players, 2, { rng: seededRandom(2), now: 0 }, 'none');
     const perf = computeTierPerformance(s.players, s.rounds, 'none');
     for (const p of s.players) assert.equal(perf.get(p.id)!.band, 'unranked');
-    assert.ok([...performanceLean(perf, s.players).values()].every((v) => v === 0));
+    assert.ok([...performanceLean(perf, s.players).values()].every((v) => v === null), 'No Scoring: no lean at all (unknown, not mid)');
   });
 
   it('few results stay neutral: 1–0 is unranked; one result never flips a band', () => {

@@ -654,7 +654,7 @@ function generateInto(session: TierSession, roundNumber: number, ctx: GenerateCo
       nowMs: ctxNow(ctx),
       arrangeOptions: ctx.arrangeOptions,
       exemptionMode: check.ok ? 'strict' : 'relaxed',
-      leanOf: (id) => lean.get(id) ?? 0,
+      leanOf: (id) => lean.get(id) ?? null,
     }),
   };
 }

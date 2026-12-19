@@ -2,9 +2,9 @@
 // into a soft placement hint for Inbetween (B) players: strong B players
 // lean towards Top-side (A) courts, weak ones towards Lower-side (C) courts,
 // the rest towards all-B courts. It never changes anyone's tier — only the
-// organiser does that — and the engine ranks it below court count, sit-out
-// fairness, partner/opponent variety and same-tier composition (see
-// tierPairings.ts), so it can only choose between otherwise-equal rounds.
+// organiser does that. The engine ranks it below court count, sit-out
+// fairness and same-tier combinations, and above cross-tier partner/opponent
+// novelty (see COST in tierPairings.ts).
 //
 // Inputs are completed rounds only: the performance that shapes the next
 // round is exactly the performance shown in Player Management, and a result
@@ -102,13 +102,15 @@ export function computeTierPerformance(players: TierPlayer[], rounds: TierRound[
   return out;
 }
 
-// The engine's view: +1 leans Top-side, -1 leans Lower-side, 0 neutral.
-// Only Tier B players get a lean; everyone else is 0.
-export function performanceLean(perf: Map<string, TierPerformance>, players: TierPlayer[]): Map<string, -1 | 0 | 1> {
-  const lean = new Map<string, -1 | 0 | 1>();
+// The engine's view: +1 leans Top-side (A-oriented), -1 leans Lower-side
+// (C-oriented), 0 mid-performing (prefers B-only courts), null unknown —
+// unranked so far, or No Scoring — so placement falls to rotation and
+// pairing variety. Only Tier B players get a lean; everyone else is null.
+export function performanceLean(perf: Map<string, TierPerformance>, players: TierPlayer[]): Map<string, -1 | 0 | 1 | null> {
+  const lean = new Map<string, -1 | 0 | 1 | null>();
   for (const p of players) {
     const band = p.tier === 'B' ? perf.get(p.id)?.band : undefined;
-    lean.set(p.id, band === 'higher' ? 1 : band === 'lower' ? -1 : 0);
+    lean.set(p.id, band === 'higher' ? 1 : band === 'lower' ? -1 : band === 'mid' ? 0 : null);
   }
   return lean;
 }

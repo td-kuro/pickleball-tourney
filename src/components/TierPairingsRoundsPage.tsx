@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { TierPlayer, TierPlayerStats, TierRound, TierScoreMode } from '../types';
+import type { PlayerTier, TierPlayer, TierPlayerStats, TierRound, TierScoreMode } from '../types';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import type { ResultInput } from '../utils/tierLeaderboard';
-import { matchCourtLabel, planTierSwap, validateTierRound } from '../utils/tierPairings';
+import { matchCourtLabel, planTierSwap, tierLabel, validateTierRound } from '../utils/tierPairings';
 import { scoreModeLabel, type TierResult } from '../utils/tierSession';
 import type { NoByeCheck } from '../utils/tierExemptions';
 import { TierNoByeConflict } from './TierNoByeConflict';
@@ -10,6 +10,15 @@ import { TierCourtCard, TierPill } from './TierCourtCard';
 import { CourtNumberChangeControl } from './CourtNumberChangeControl';
 import { TierScoreModePicker } from './TierScoreModePicker';
 import { TierResultEntry } from './TierResultEntry';
+
+// Why a round may mix more than court count needs: an exhausted Top (A) or
+// Lower (C) tier opens its own side to Inbetween players (see COST in
+// tierPairings.ts). Inbetween being exhausted alone opens nothing.
+function exhaustedNote(tiers: PlayerTier[] | undefined): string {
+  if (!tiers || tiers.length === 0) return '';
+  const sides = [tiers.includes('A') && 'Top / Inbetween', tiers.includes('C') && 'Lower / Inbetween'].filter(Boolean);
+  return ` Every same-tier pairing already played in ${tiers.map(tierLabel).join(', ')}${sides.length > 0 ? ` — ${sides.join(' and ')} courts may mix for variety` : ''}.`;
+}
 
 interface TierPairingsRoundsPageProps {
   round: TierRound | undefined;
@@ -264,6 +273,7 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
                 ? ' — not enough players for more.'
                 : '.'}{' '}
             {info.method === 'exhaustive' ? 'Pairings: best of every arrangement.' : 'Pairings: best found by search.'}
+            {exhaustedNote(info.exhaustedTiers)}
             {openRound.regenerationCount > 0 && ` Regenerated ${openRound.regenerationCount}×.`}
             {openRound.manuallyAdjusted && ' Includes manual changes (marked Manual) — they are kept until you regenerate.'}
           </p>
