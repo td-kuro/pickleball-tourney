@@ -5,13 +5,16 @@
 // partner/opponent repeat — across all tiers — above tier composition, so
 // once any same-tier repeat loomed (round 3 or so with 8 per tier) the
 // engine mixed tiers to buy novelty. Same-tier composition now ranks first
-// until a tier's same-tier novelty is exhausted (sameTierNovelty).
+// until a tier's same-tier novelty is exhausted (sameTierNovelty). Updated
+// for per-tier exhaustion (tierExhaustion.test.ts): a side may mix beyond
+// the minimum once its own outer tier is exhausted.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { PlayerTier, TierPlayer, TierRound, TierScoreMode, TierSession } from '../src/types';
 import { noByeFeasibility } from '../src/utils/tierExemptions';
 import {
   arrangeMatches,
+  COST,
   computeTierStats,
   eligibleTierPlayers,
   generateTierRound,
@@ -180,12 +183,13 @@ describe('Test 1: perfect same-tier distribution (8 A / 8 B / 8 C, 6 courts)', (
         assert.equal(round.matches.length, 6, `seed ${seed} r${r}: courts`);
         assert.equal(round.restingPlayerIds.length, 0, `seed ${seed} r${r}: all 24 play`);
         const exhausted = round.arrangement?.exhaustedTiers ?? [];
-        // A/B mixing needs both A and B exhausted, B/C both B and C.
+        // 8 / 8 / 8 needs no mixing: an A/B court only once A is exhausted,
+        // a B/C court only once C is (per-tier exhaustion).
         for (const m of round.matches) {
           const tiers = tiersOf(round, m);
           if (!isMixed(tiers)) continue;
           const side = tiers.includes('A') ? 'A' : 'C';
-          assert.ok(exhausted.includes(side) && exhausted.includes('B'), `seed ${seed} r${r}: ${tiers.join('')} before ${side}/B novelty was exhausted (exhausted: ${exhausted.join(',') || 'none'})`);
+          assert.ok(exhausted.includes(side), `seed ${seed} r${r}: ${tiers.join('')} before ${side} was exhausted (exhausted: ${exhausted.join(',') || 'none'})`);
         }
         if (mixedCourts(round) === 0) pureRounds++;
         s = play(s, ctx);
@@ -267,8 +271,8 @@ describe('Test 2: same-tier novelty exists (repeated partners in history)', () =
     // are exactly the cross-group ones, so every pure A court should face
     // groups against each other (cost level [4] counts repeated opponents).
     const result = arrangeMatches(ids, tierOf, history, seededRandom(3), { method: 'exhaustive' });
-    assert.equal(result.cost[0], 0);
-    assert.equal(result.cost[4], 0, 'no repeated same-tier opponent when unused ones can be arranged');
+    assert.equal(result.cost[COST.PROTECTED], 0);
+    assert.equal(result.cost[COST.SAME_OPPONENT_REPEATS], 0, 'no repeated same-tier opponent when unused ones can be arranged');
   });
 
   it('once every same-tier pair has partnered and opposed, mixing for variety is allowed', () => {
@@ -321,7 +325,7 @@ describe('Test 3: mixing required for maximum participation (6 A / 10 B / 8 C, 6
 // --- Test 4 ----------------------------------------------------------------------------
 
 describe('Test 4: insufficient same-tier players (3 A / 9 B / 8 C, 5 courts)', () => {
-  it('five courts; B completes the A court; C courts stay pure; no A/C', () => {
+  it('five courts; B completes the A court (one extra A/B court once A is exhausted); C courts stay pure; no A/C', () => {
     for (let seed = 1; seed <= 6; seed++) {
       const ctx = { rng: seededRandom(seed), now: 0, arrangeOptions: FAST };
       const players = roster(3, 9, 8);
@@ -331,7 +335,10 @@ describe('Test 4: insufficient same-tier players (3 A / 9 B / 8 C, 5 courts)', (
         assertAutoRound(round, players, 5);
         assert.equal(round.matches.length, maxValidMatches(3, 9, 8, 5));
         assert.equal(round.matches.length, 5);
-        assert.deepEqual(sideMixing(round, 'A'), [1, 1], `seed ${seed} r${r}: AAAB`);
+        // Three A players have three A pairs: once each has partnered and
+        // opposed (round 4 at the earliest), A may take one more B court.
+        if ((round.arrangement?.exhaustedTiers ?? []).includes('A')) assert.ok(sideMixing(round, 'A')[0] <= 2, `seed ${seed} r${r}: at most one extra A/B court`);
+        else assert.deepEqual(sideMixing(round, 'A'), [1, 1], `seed ${seed} r${r}: AAAB`);
         assert.deepEqual(sideMixing(round, 'C'), [0, 0], `seed ${seed} r${r}: CCCC × 2`);
         s = play(s, ctx);
       }
@@ -652,16 +659,23 @@ describe('Test 10: randomised property testing (seeded)', () => {
         } else {
           assert.equal(round.matches.length, maxValidMatches(cnt('A'), cnt('B'), cnt('C'), courts), `${label}: max courts (relaxed)`);
         }
-        // Same-tier priority: on a side whose tiers are not both exhausted,
-        // mixing is exactly the minimum the playing mix requires.
+        // Same-tier priority: on a side whose outer tier is not exhausted,
+        // mixing is exactly the minimum the playing mix requires; while B is
+        // not exhausted, each exhausted outer tier costs at most one B-only
+        // court.
         const ex = round.arrangement?.exhaustedTiers ?? [];
         for (const side of ['A', 'C'] as const) {
-          if (ex.includes(side) && ex.includes('B')) continue;
+          if (ex.includes(side)) continue;
           lockedSides++;
           assert.deepEqual(sideMixing(round, side), sideMinimum(round, side), `${label}: ${side} side mixed more than needed`);
         }
         const pa = playingCount(round, 'A');
         const pc = playingCount(round, 'C');
+        if (!ex.includes('B')) {
+          const pureB = round.matches.filter((m) => tiersOf(round, m).every((x) => x === 'B')).length;
+          const allowance = (ex.includes('A') && pa > 0 ? 1 : 0) + (ex.includes('C') && pc > 0 ? 1 : 0);
+          assert.ok(pureB >= round.matches.length - Math.ceil(pa / 4) - Math.ceil(pc / 4) - allowance, `${label}: B-only courts not preserved`);
+        }
         if (ex.length === 0) {
           assert.equal(mixedCourts(round), minimumMixedCourts(pa, pc), `${label}: mixed courts`);
           assert.equal(bOnMixed(round), minimumTierMixing(pa, pc), `${label}: B on mixed courts`);

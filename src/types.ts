@@ -1318,10 +1318,25 @@ export interface TierArrangementInfo {
   // No Bye players resting because the organiser chose to generate anyway
   // when their exemptions could not all be honoured.
   exemptionOverrideIds?: string[];
-  // Tiers whose same-tier novelty was exhausted when this round was
-  // generated (see sameTierNovelty in tierPairings.ts): only then may
+  // Tiers whose same-tier combinations were exhausted when this round was
+  // generated (see tierCombinationStatus in tierPairings.ts): only then may
   // automatic rounds mix that tier beyond what court count requires.
   exhaustedTiers?: PlayerTier[];
+  // Per-tier combination status of the players arranged (older saves: absent).
+  tierStatus?: TierCombinationStatus[];
+}
+
+// Same-tier combination status of one tier, for the players about to be
+// arranged. Partner and opponent history are judged independently.
+export interface TierCombinationStatus {
+  tier: PlayerTier;
+  players: number;
+  hasUnusedPartners: boolean;
+  hasUnusedOpponents: boolean;
+  // Some unused same-tier partner or opponent pair can be put on court this
+  // round (any two players of a tier with 2+ playing can share a court).
+  hasFeasibleUnusedCombinations: boolean;
+  isExhausted: boolean;
 }
 
 export interface TierSettings {
@@ -1405,6 +1420,18 @@ export interface TierPlayerStats {
   // pair histories above with current tiers, so a tier change keeps history.
   partnerTierCounts: Record<PlayerTier, number>;
   opponentTierCounts: Record<PlayerTier, number>;
+  // Tier B placement: completed games this player played as a B on a court
+  // with A players (A-oriented / Top side), on an all-B court (B-only), or
+  // with C players (C-oriented / Lower side); the same for the latest
+  // RECENT_SIDE_WINDOW completed rounds; and the latest round of each side.
+  // Used to rotate which comparable B players fill A and C seats.
+  topSideGames: number;
+  bOnlyGames: number;
+  lowSideGames: number;
+  recentTopSideGames: number;
+  recentLowSideGames: number;
+  lastTopSideRound?: number;
+  lastLowSideRound?: number;
 }
 
 // One player's line on the Tier-Based Pairings leaderboard, derived from

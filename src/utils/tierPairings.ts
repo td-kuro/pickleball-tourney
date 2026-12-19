@@ -25,20 +25,25 @@
 //      most-due players in each tier rest; the splits are compared
 //      lexicographically on fairness (see restKey).
 //   3. Who plays with/against whom (arrangeMatches) — compared as a tuple
-//      (never summed with weights; see the cost levels below): same-tier
-//      composition first while same-tier novelty remains, then same-tier
-//      partner and opponent repeats, then cross-tier repeats, then
-//      composition, Tier B performance lean and team balance. Players get
-//      to play with and against their own tier before the engine mixes
-//      tiers for variety; mixing beyond what court count requires is
-//      allowed only once a tier's same-tier novelty is exhausted
-//      (sameTierNovelty). Exhaustive for up to 3 courts; above that a
-//      randomised local search with restarts and a time budget. Every
-//      candidate it ever holds is valid, so the fallback can only be less
-//      varied, never invalid, and the round records which method ran.
+//      (never summed with weights; see COST below). Exhaustion is judged per
+//      tier (tierCombinationStatus): a tier is exhausted once every pair of
+//      its playing players has partnered and opposed. Players of a tier with
+//      unused combinations stay off mixed courts beyond what court count
+//      requires; an exhausted A (or C) tier may mix with B — at most one
+//      extra mixed court a round while B still has combinations, so B-only
+//      matches carry on — and B may join A/C courts beyond the minimum only
+//      where that outer tier is exhausted too. A and C never mix. Then:
+//      same-tier repeats, Tier B performance placement (above any cross-tier
+//      novelty), rotation among equally suitable B players, cross-tier
+//      repeats, composition and team balance. Exhaustive for up to 3 courts;
+//      above that a randomised local search with restarts and a time
+//      budget. Every candidate it ever holds is valid, so the fallback can
+//      only be less varied, never invalid, and the round records which
+//      method ran.
 import type {
   PlayerTier,
   TierArrangementInfo,
+  TierCombinationStatus,
   TierMatch,
   TierPlayer,
   TierPlayerStats,
@@ -134,6 +139,11 @@ function emptyStats(playerId: string): TierPlayerStats {
     lastOpponentRound: {},
     partnerTierCounts: { A: 0, B: 0, C: 0 },
     opponentTierCounts: { A: 0, B: 0, C: 0 },
+    topSideGames: 0,
+    bOnlyGames: 0,
+    lowSideGames: 0,
+    recentTopSideGames: 0,
+    recentLowSideGames: 0,
   };
 }
 
@@ -158,13 +168,20 @@ export function computeTierStats(players: TierPlayer[], rounds: TierRound[]): Ma
   const currentTier = new Map(players.map((p) => [p.id, p.tier]));
 
   const completed = completedTierRounds(rounds);
-  for (const round of completed) {
+  const recentFrom = completed.length - RECENT_SIDE_WINDOW;
+  for (const [index, round] of completed.entries()) {
+    const recent = index >= recentFrom;
     // The tier that applied when it was played; older saves fall back to now.
     const tierThen = (id: string) => round.playerTiers?.[id] ?? currentTier.get(id);
     const playing = round.matches.flatMap((m) => [...m.teamAPlayerIds, ...m.teamBPlayerIds]);
     const eligible = playing.length + round.restingPlayerIds.length;
     const restShare = eligible > 0 ? round.restingPlayerIds.length / eligible : 0;
     for (const match of round.matches) {
+      // Tier B placement: a B player on a court with A players filled an
+      // A-oriented (Top-side) seat, with C players a C-oriented one, and
+      // otherwise played B-only.
+      const courtTiers = [...match.teamAPlayerIds, ...match.teamBPlayerIds].map(tierThen);
+      const courtSide = courtTiers.includes('A') ? 1 : courtTiers.includes('C') ? -1 : 0;
       for (const [team, other] of [
         [match.teamAPlayerIds, match.teamBPlayerIds],
         [match.teamBPlayerIds, match.teamAPlayerIds],
@@ -175,6 +192,17 @@ export function computeTierStats(players: TierPlayer[], rounds: TierRound[]): Ma
           s.eligibleRounds += 1;
           s.expectedSitOuts += restShare;
           s.lastPlayedRound = round.roundNumber;
+          if (tierThen(id) === 'B') {
+            if (courtSide === 1) {
+              s.topSideGames += 1;
+              if (recent) s.recentTopSideGames += 1;
+              s.lastTopSideRound = round.roundNumber;
+            } else if (courtSide === -1) {
+              s.lowSideGames += 1;
+              if (recent) s.recentLowSideGames += 1;
+              s.lastLowSideRound = round.roundNumber;
+            } else s.bOnlyGames += 1;
+          }
           const partner = team[0] === id ? team[1] : team[0];
           s.partnerHistory[partner] = (s.partnerHistory[partner] ?? 0) + 1;
           s.lastPartnerRound[partner] = round.roundNumber;
@@ -357,39 +385,84 @@ function compareKeyVectors(x: readonly (readonly number[])[], y: readonly (reado
 
 // --- Stage 3: who plays with/against whom -------------------------------------
 
-// Per-court cost, compared lexicographically (index 0 most important).
-// "Same-tier" pairs are two players of the same (current) tier; a court is
-// "mixed" when it has B players together with A or C players.
+// Per-court cost, compared lexicographically (index 0 most important) — the
+// spec's optimisation priorities 3–10 (1–2, court count and sit-outs, are
+// fixed by stages 1–2 before this runs). Terms:
+//   - a court is "mixed" when it has B players with A players (Top side) or
+//     with C players (Lower side); its side's "outer" tier is A or C;
+//   - a tier is "exhausted" when no unused same-tier partner or opponent
+//     pair remains among its playing players (tierCombinationStatus);
+//   - same-tier pairs of a non-exhausted tier are "protected" pairs.
 //
-//   [0] locked mixing — 1 for a mixed court while same-tier novelty remains
-//       on that side (see sameTierNovelty: Top side = A and B, Lower side =
-//       C and B). Ranked above every variety level, so players play with and
-//       against their own tier before the engine mixes tiers for variety.
-//       Mixing that court count requires is the same for every grouping
-//       (stages 1–2 already fixed who plays), so it never blocks a court;
-//   [1] locked mixing — B players on those courts (AAAA + AABB beats two
-//       AAAB courts at [0]; at [1] it keeps the number of B placed there
-//       minimal);
-//   [2] same-tier partnerships that also partnered in the latest round —
-//       ranked above the repeat count: once a player has partnered every
-//       same-tier peer, the same partner two rounds running is avoided even
-//       if it costs a second (older) repeat elsewhere;
-//   [3] Σ (times already partnered)² over same-tier partnerships — new
-//       partners cost 0, and one partner repeated twice costs more than two
-//       partners repeated once (least-frequent repeats first);
-//   [4] Σ (times already opposed)² over same-tier opponent pairs;
-//   [5] same-tier opponent pairs that also met in the latest round;
-//   [6]–[9] the same four for cross-tier partners ([6] latest round, [7]
-//       repeats²) and opponents ([8] repeats², [9] latest round) — overall
-//       variety, ranked below same-tier variety;
-//   [10] mixed courts, [11] B players on mixed courts — composition once
-//       novelty is exhausted (it still breaks ties in favour of pure courts);
-//   [12] Tier B performance lean: for each B player, the squared distance
-//       between their lean (+1 higher-performing, 0 mid/unranked, -1
-//       lower) and the court's side (+1 has A, 0 all-B, -1 has C);
-//   [13] team strength difference (balance) — A 3, B 2 (±0.5 by lean), C 1.
-export const COST_LEVELS = 14;
+//   [0]  PROTECTED — players on mixed courts whose tier still has unused
+//        combinations: an outer-tier (A/C) player counts unless their tier is
+//        exhausted; a B player counts unless B or that court's outer tier is
+//        exhausted. So an exhausted A tier may take B players (Scenario A),
+//        an exhausted B tier may join A/C courts only where A/C are
+//        exhausted too (Scenario B), and C keeps its courts while A runs out.
+//        Mixing the playing mix requires costs the same in every grouping
+//        (stages 1–2 fixed who plays), so this never blocks a court.
+//   [1]  B_ONLY_LOST — while B is not exhausted: B-only courts lost beyond
+//        an allowance of one per exhausted outer tier, against the
+//        least-mixed composition. An exhausted tier gets one extra mixed
+//        court a round, never all of Tier B (B-only preserved where feasible);
+//   [2]  B_PERFORMANCE — for each B player with a known band, the squared
+//        distance between their lean (+1 higher, 0 mid, -1 lower) and the
+//        court's side (+1 Top, 0 all-B, -1 Lower). Unranked / No Scoring B
+//        players have no preference. Once [0]–[1] have settled how much
+//        mixing there is, performance is the primary say in which B players
+//        fill those seats: above every partner/opponent term, so a
+//        higher-performing B fills an A court before a lower-performing one
+//        even when the latter's opponents would be new (or the B-only courts
+//        left behind would repeat a pair), and with every tier exhausted
+//        strong Bs mix up, weak Bs down, mid Bs stay B-only;
+//   [3]–[6] partner (latest round, repeats²) and opponent (repeats², latest
+//        round) repeats within non-exhausted tiers — unused same-tier
+//        combinations are used first. The latest-round flags rank above /
+//        below the repeat counts: the same partner two rounds running is the
+//        worst repeat;
+//   [7]–[10] partner/opponent repeats within exhausted tiers — the variety
+//        cross-tier mixing exists to buy, so among performance-equal options
+//        it decides how much an open side mixes (within [0]–[1]);
+//   [11] B_RECENT_SIDE — B players on a mixed court: Σ (games on that side in
+//        the last RECENT_SIDE_WINDOW rounds)²;
+//   [12] B_SIDE_GAMES — Σ (games on that side, whole session)²;
+//   [13] B_CROSS_GAMES — Σ (A- plus C-oriented games)². [11]–[13] rotate the
+//        seats among equally suitable B players: below [2], so rotation never
+//        sends a mid B up in place of a higher-performing one, and below
+//        [7]–[10], so it chooses who mixes, never whether;
+//   [14]–[17] cross-tier partner (latest, repeats²) and opponent (repeats²,
+//        latest) repeats;
+//   [18] mixed courts, [19] B players on them — pure courts win ties;
+//   [20] team strength difference (balance) — A 3, B 2 (±0.5 by lean), C 1.
+export const COST = {
+  PROTECTED: 0,
+  B_ONLY_LOST: 1,
+  B_PERFORMANCE: 2,
+  SAME_PARTNER_LAST: 3,
+  SAME_PARTNER_REPEATS: 4,
+  SAME_OPPONENT_REPEATS: 5,
+  SAME_OPPONENT_LAST: 6,
+  EXHAUSTED_PARTNER_LAST: 7,
+  EXHAUSTED_PARTNER_REPEATS: 8,
+  EXHAUSTED_OPPONENT_REPEATS: 9,
+  EXHAUSTED_OPPONENT_LAST: 10,
+  B_RECENT_SIDE: 11,
+  B_SIDE_GAMES: 12,
+  B_CROSS_GAMES: 13,
+  CROSS_PARTNER_LAST: 14,
+  CROSS_PARTNER_REPEATS: 15,
+  CROSS_OPPONENT_REPEATS: 16,
+  CROSS_OPPONENT_LAST: 17,
+  MIXED_COURTS: 18,
+  B_ON_MIXED: 19,
+  BALANCE: 20,
+} as const;
+export const COST_LEVELS = 21;
 export type ArrangementCost = number[];
+
+// Completed rounds that count as "recent" for Tier B seat rotation.
+export const RECENT_SIDE_WINDOW = 3;
 
 export interface PairHistory {
   partner: (i: number, j: number) => number;
@@ -410,15 +483,24 @@ interface Engine {
   strength: number[];
   // bit 1 = A, bit 2 = C, per player index
   mask: number[];
-  // Tier B performance lean per player index (0 for A and C players).
+  // Tier B performance lean per player index (0 for A and C players), and
+  // whether it is known (false: unranked, No Scoring, or not a B player).
   lean: number[];
+  leanKnown: boolean[];
   isB: boolean[];
   history: PairHistory;
-  // Same-tier novelty remains on the Top (A/B) or Lower (C/B) side, so
-  // mixing there is ranked at [0]–[1] instead of [10]–[11].
-  lockTop: boolean;
-  lockLow: boolean;
+  exhausted: Record<PlayerTier, boolean>;
+  // B-only courts in the least-mixed composition, and how many of them may
+  // be given up ([1]); Infinity when B is exhausted (nothing to preserve).
+  bOnlyBaseline: number;
+  bOnlyAllowance: number;
+  // Tier B placement history per player index (see TierPlayerStats).
+  topGames: number[];
+  lowGames: number[];
+  recentTop: number[];
+  recentLow: number[];
   novelty: Record<PlayerTier, TierNovelty>;
+  status: TierCombinationStatus[];
 }
 
 // --- Same-tier novelty and exhaustion ------------------------------------------
@@ -432,21 +514,22 @@ export interface TierNovelty {
   pairs: number;
   unusedPartnerPairs: number;
   unusedOpponentPairs: number;
-  // Whether this round can seat four of them on a court of their own.
+  // Whether this round can seat four of them on a court of their own
+  // (informational; exhaustion does not depend on it — see below).
   pureCourtPossible: boolean;
-  // No feasible same-tier novelty left: either no pure court is possible,
-  // or every same-tier pair has both partnered and opposed at least once.
+  // No feasible same-tier combination left: every same-tier pair has both
+  // partnered and opposed at least once (or there is no pair at all).
   exhausted: boolean;
 }
 
-// Practical exhaustion test, per tier, for the players about to be
-// arranged. A same-tier relationship counts as feasible novelty only if the
-// tier can fill a court of its own this round (A or C: 4+ playing; B: 4+
-// left after completing the A and C courts) — then any two of its players
-// can be put on that court together, as partners or as opponents. It does
-// not wait for every possible four-player grouping to occur: once every
-// pair has partnered and opposed, repeats within the tier are unavoidable
-// and mixing may be used for variety.
+// Exhaustion, per tier, for the players about to be arranged — the ones
+// available, not resting, on the courts in use. Any two playing players of
+// one tier can share a court this round (four-player courts: as partners,
+// or as opponents with one partner each), so an unused pair is always a
+// feasible combination; the tier is exhausted only when none is left. It
+// does not depend on how many rounds have been played, and it is computed
+// afresh each round, so joins, departures, returns and tier changes are
+// reflected immediately (history is kept by player, not by tier).
 export function sameTierNovelty(tiers: PlayerTier[], history: PairHistory): Record<PlayerTier, TierNovelty> {
   const count = { A: 0, B: 0, C: 0 };
   for (const t of tiers) count[t] += 1;
@@ -472,75 +555,117 @@ export function sameTierNovelty(tiers: PlayerTier[], history: PairHistory): Reco
       unusedPartnerPairs,
       unusedOpponentPairs,
       pureCourtPossible,
-      exhausted: !pureCourtPossible || (unusedPartnerPairs === 0 && unusedOpponentPairs === 0),
+      exhausted: unusedPartnerPairs === 0 && unusedOpponentPairs === 0,
     };
   }
   return out;
 }
 
-// [0]/[1] and [10]–[12] depend only on who is on the court, not the split.
-function courtTierCosts(engine: Engine, q: number[]): { locked: number; lockedB: number; mixed: number; mixedB: number; lean: number } {
-  const m = courtMask(engine, q);
-  const side = m & 1 ? 1 : m & 2 ? -1 : 0;
-  let bCount = 0;
-  let lean = 0;
-  for (const i of q) {
-    if (!engine.isB[i]) continue;
-    bCount += 1;
-    // Squared, so the cost rises faster the further a player is from
-    // their side: a higher-performing B on a Lower court (4) costs more
-    // than a neutral B there plus the strong one on an all-B court
-    // (1 + 1). With plain distance both cost 2 and performance had no say.
-    const d = engine.lean[i] - side;
-    lean += d * d;
-  }
-  const mixed = side !== 0 && bCount > 0 ? 1 : 0;
-  const mixedB = mixed ? bCount : 0;
-  const lockedSide = side === 1 ? engine.lockTop : side === -1 ? engine.lockLow : false;
-  return { locked: lockedSide ? mixed : 0, lockedB: lockedSide ? mixedB : 0, mixed, mixedB, lean };
+export function tierCombinationStatus(tiers: PlayerTier[], history: PairHistory): TierCombinationStatus[] {
+  const novelty = sameTierNovelty(tiers, history);
+  return TIERS.map((tier) => {
+    const n = novelty[tier];
+    const feasible = n.unusedPartnerPairs > 0 || n.unusedOpponentPairs > 0;
+    return {
+      tier,
+      players: n.players,
+      hasUnusedPartners: n.unusedPartnerPairs > 0,
+      hasUnusedOpponents: n.unusedOpponentPairs > 0,
+      hasFeasibleUnusedCombinations: feasible,
+      isExhausted: !feasible,
+    };
+  });
 }
 
+// Court-level terms: everything that depends only on who is on the court.
+function courtTierCosts(engine: Engine, q: number[]) {
+  const m = courtMask(engine, q);
+  const side = m & 1 ? 1 : m & 2 ? -1 : 0;
+  const outer: PlayerTier | null = side === 1 ? 'A' : side === -1 ? 'C' : null;
+  let bCount = 0;
+  for (const i of q) if (engine.isB[i]) bCount += 1;
+  const mixed = outer !== null && bCount > 0 ? 1 : 0;
+  let protectedPlayers = 0;
+  let lean = 0;
+  let recent = 0;
+  let sideGames = 0;
+  let cross = 0;
+  for (const i of q) {
+    if (mixed) {
+      const ex = engine.exhausted;
+      if (engine.isB[i] ? !ex.B && !ex[outer!] : !ex[engine.tier[i]]) protectedPlayers += 1;
+    }
+    if (!engine.isB[i]) continue;
+    // Squared, so the cost rises faster the further a player is from
+    // their side: a higher-performing B on a Lower court (4) costs more
+    // than a neutral B there plus the strong one on an all-B court (1 + 1).
+    if (engine.leanKnown[i]) {
+      const d = engine.lean[i] - side;
+      lean += d * d;
+    }
+    if (mixed) {
+      const r = side === 1 ? engine.recentTop[i] : engine.recentLow[i];
+      const g = side === 1 ? engine.topGames[i] : engine.lowGames[i];
+      const x = engine.topGames[i] + engine.lowGames[i];
+      recent += r * r;
+      sideGames += g * g;
+      cross += x * x;
+    }
+  }
+  return { protectedPlayers, pureB: bCount === 4 ? 1 : 0, mixed, mixedB: mixed ? bCount : 0, lean, recent, sideGames, cross };
+}
+
+// One split's raw cost. Level [1] holds the court's raw B-only count here;
+// finalCost turns the total into B-only courts lost beyond the allowance.
 function splitCost(engine: Engine, q: number[], split: [number, number, number, number]): ArrangementCost {
   const [w, x, y, z] = split.map((s) => q[s]);
   const h = engine.history;
-  const same = (i: number, j: number) => engine.tier[i] === engine.tier[j];
-  // [same-tier, cross-tier] × [repeats², latest round]
-  const partner = [0, 0, 0, 0];
+  const c = new Array(COST_LEVELS).fill(0);
+  // Base index of a pair's partner block: same-tier (non-exhausted),
+  // same-tier (exhausted) or cross-tier.
+  const block = (i: number, j: number) =>
+    engine.tier[i] !== engine.tier[j] ? COST.CROSS_PARTNER_LAST : engine.exhausted[engine.tier[i]] ? COST.EXHAUSTED_PARTNER_LAST : COST.SAME_PARTNER_LAST;
   for (const [i, j] of [[w, x], [y, z]]) {
-    const o = same(i, j) ? 0 : 2;
-    const c = h.partner(i, j);
-    partner[o] += c * c;
-    if (h.partnerLast(i, j)) partner[o + 1] += 1;
+    const b = block(i, j);
+    if (h.partnerLast(i, j)) c[b] += 1;
+    const n = h.partner(i, j);
+    c[b + 1] += n * n;
   }
-  const opp = [0, 0, 0, 0];
   for (const i of [w, x]) {
     for (const j of [y, z]) {
-      const o = same(i, j) ? 0 : 2;
-      const c = h.opponent(i, j);
-      opp[o] += c * c;
-      if (h.opponentLast(i, j)) opp[o + 1] += 1;
+      const b = block(i, j);
+      const n = h.opponent(i, j);
+      c[b + 2] += n * n;
+      if (h.opponentLast(i, j)) c[b + 3] += 1;
     }
   }
   const t = courtTierCosts(engine, q);
-  return [
-    t.locked,
-    t.lockedB,
-    partner[1],
-    partner[0],
-    opp[0],
-    opp[1],
-    partner[3],
-    partner[2],
-    opp[2],
-    opp[3],
-    t.mixed,
-    t.mixedB,
-    t.lean,
-    Math.abs(engine.strength[w] + engine.strength[x] - engine.strength[y] - engine.strength[z]),
-  ];
+  c[COST.PROTECTED] = t.protectedPlayers;
+  c[COST.B_ONLY_LOST] = t.pureB;
+  c[COST.B_PERFORMANCE] = t.lean;
+  c[COST.B_RECENT_SIDE] = t.recent;
+  c[COST.B_SIDE_GAMES] = t.sideGames;
+  c[COST.B_CROSS_GAMES] = t.cross;
+  c[COST.MIXED_COURTS] = t.mixed;
+  c[COST.B_ON_MIXED] = t.mixedB;
+  c[COST.BALANCE] = Math.abs(engine.strength[w] + engine.strength[x] - engine.strength[y] - engine.strength[z]);
+  return c;
+}
+
+// Raw round total → the cost that is compared and reported.
+function finalCost(engine: Engine, raw: ArrangementCost): ArrangementCost {
+  const out = [...raw];
+  out[COST.B_ONLY_LOST] = Math.max(0, engine.bOnlyBaseline - raw[COST.B_ONLY_LOST] - engine.bOnlyAllowance);
+  return out;
+}
+
+function compareRaw(engine: Engine, x: ArrangementCost, y: ArrangementCost): number {
+  return compareTuples(finalCost(engine, x), finalCost(engine, y));
 }
 
 // Best split of a court's four players, plus every split tied with it.
+// Level [1] is the same for every split of a court, so comparing raw split
+// costs is exact.
 function bestSplits(engine: Engine, q: number[]): { cost: ArrangementCost; splits: number[] } {
   let cost: ArrangementCost | null = null;
   let splits: number[] = [];
@@ -586,9 +711,19 @@ const LOCAL_SEARCH_RESTARTS = 30;
 const LOCAL_SEARCH_TIME_BUDGET_MS = 120;
 const HARD_LIMIT_FACTOR = 3;
 
+export interface SideHistory {
+  topGames: number;
+  lowGames: number;
+  recentTopGames: number;
+  recentLowGames: number;
+}
+
 export interface ArrangeOptions {
-  // Tier B performance lean (+1 / 0 / -1) by player id; absent = neutral.
-  leanOf?: (id: string) => number;
+  // Tier B performance lean (+1 / 0 / -1) by player id; null or absent =
+  // unknown (unranked, or No Scoring) — no placement preference.
+  leanOf?: (id: string) => number | null;
+  // Tier B placement history by player id (see TierPlayerStats). Absent = none.
+  sideHistoryOf?: (id: string) => SideHistory | undefined;
   // Tests: force the local search even for small rounds.
   method?: 'exhaustive' | 'local-search';
   restarts?: number;
@@ -600,8 +735,9 @@ export interface Arrangement {
   courts: number[][];
   cost: ArrangementCost;
   method: 'exhaustive' | 'local-search';
-  // Same-tier novelty of the players arranged (decides cost levels [0]/[1]).
+  // Same-tier novelty and combination status of the players arranged.
   novelty: Record<PlayerTier, TierNovelty>;
+  status: TierCombinationStatus[];
 }
 
 function enumerateGroupings(n: number, visit: (courts: number[][]) => void) {
@@ -645,6 +781,10 @@ function materialise(engine: Engine, courts: number[][], rng: RandomSource): num
   });
 }
 
+function result(engine: Engine, courts: number[][], raw: ArrangementCost, method: Arrangement['method'], rng: RandomSource): Arrangement {
+  return { courts: materialise(engine, courts, rng), cost: finalCost(engine, raw), method, novelty: engine.novelty, status: engine.status };
+}
+
 function arrangeExhaustive(engine: Engine, rng: RandomSource): Arrangement {
   const cache = new Map<string, ArrangementCost>();
   const courtCost = (q: number[]) => {
@@ -663,7 +803,7 @@ function arrangeExhaustive(engine: Engine, rng: RandomSource): Arrangement {
     const costs = courts.map(courtCost);
     if (costs.some((c) => c.length === 0)) return;
     const total = totalCost(costs);
-    const cmp = bestCost ? compareTuples(total, bestCost) : -1;
+    const cmp = bestCost ? compareRaw(engine, total, bestCost) : -1;
     if (cmp < 0) {
       best = courts.map((q) => [...q]);
       bestCost = total;
@@ -675,7 +815,7 @@ function arrangeExhaustive(engine: Engine, rng: RandomSource): Arrangement {
     }
   });
   if (!best) throw new Error('No valid arrangement exists for these players.');
-  return { courts: materialise(engine, best, rng), cost: bestCost!, method: 'exhaustive', novelty: engine.novelty };
+  return result(engine, best, bestCost!, 'exhaustive', rng);
 }
 
 // A random valid starting grouping: pick how many courts are top-side
@@ -705,10 +845,10 @@ function randomValidGrouping(engine: Engine, rng: RandomSource): number[][] {
 // The least-mixed grouping: ceil(a/4) Top-side courts and ceil(c/4)
 // Lower-side courts, the B players needed to complete them chosen by lean
 // (strongest to the Top side, weakest to the Lower side, random among
-// equals), and every other B player on all-B courts. Its level-[4] cost is
-// the minimum possible, so the local search starts from the right
-// composition and only has to trade within it.
-function tierSortedGrouping(engine: Engine, rng: RandomSource, byLean = true): number[][] {
+// equals), and every other B player on all-B courts. With extraTop /
+// extraLow, that many more courts on each side (an open side's B-only
+// allowance), with that side's A or C players spread across its courts.
+function tierSortedGrouping(engine: Engine, rng: RandomSource, byLean = true, extraTop = 0, extraLow = 0): number[][] {
   const k = engine.ids.length / 4;
   const as: number[] = [];
   const bs: number[] = [];
@@ -717,14 +857,18 @@ function tierSortedGrouping(engine: Engine, rng: RandomSource, byLean = true): n
   shuffleInPlace(as, rng);
   shuffleInPlace(cs, rng);
   shuffleInPlace(bs, rng);
-  if (byLean) bs.sort((x, y) => engine.lean[y] - engine.lean[x]);
-  const top = Math.ceil(as.length / 4);
-  const low = Math.ceil(cs.length / 4);
+  const leanKey = (i: number) => (engine.leanKnown[i] ? engine.lean[i] : 0);
+  if (byLean) bs.sort((x, y) => leanKey(y) - leanKey(x));
+  const top = Math.ceil(as.length / 4) + extraTop;
+  const low = Math.ceil(cs.length / 4) + extraLow;
   if (top + low > k) return randomValidGrouping(engine, rng);
   const topNeed = 4 * top - as.length;
   const lowNeed = 4 * low - cs.length;
+  if (topNeed + lowNeed > bs.length) return randomValidGrouping(engine, rng);
   const topSeats = [...as, ...bs.slice(0, topNeed)];
   const lowSeats = [...cs, ...bs.slice(bs.length - lowNeed)];
+  if (extraTop > 0) shuffleInPlace(topSeats, rng);
+  if (extraLow > 0) shuffleInPlace(lowSeats, rng);
   const middle = shuffleInPlace(bs.slice(topNeed, bs.length - lowNeed), rng);
   const seats = [...topSeats, ...middle, ...lowSeats];
   const courts: number[][] = [];
@@ -755,27 +899,34 @@ function arrangeLocalSearch(engine: Engine, rng: RandomSource, options: ArrangeO
   let best: number[][] | null = null;
   let bestCost: ArrangementCost | null = null;
   let ties = 0;
+  // Sides whose outer tier is exhausted may mix beyond the minimum.
+  const openTop = engine.exhausted.A && engine.novelty.A.players > 0;
+  const openLow = engine.exhausted.C && engine.novelty.C.players > 0;
+  const anyOpen = openTop || openLow;
 
   for (let attempt = 0; attempt < restarts; attempt++) {
     if (attempt > 0 && now() - started > budget) break;
-    // While same-tier novelty remains, mixing is the top priority, so every
-    // start is a least-mixed composition (B players for the mixed seats by
-    // lean on the first start, at random on the others) and the climb
-    // trades within it. Once novelty is exhausted on both sides, one such
-    // start and the rest fully random: random starts were measured to give
-    // better variety, which then outranks composition.
-    const locked = engine.lockTop || engine.lockLow;
-    const courts = attempt === 0 || locked ? tierSortedGrouping(engine, rng, attempt === 0) : randomValidGrouping(engine, rng);
+    // While both sides are locked, extra mixing only costs, so every start
+    // is a least-mixed composition (B players for the mixed seats by lean
+    // on the first start, at random on the others) and the climb trades
+    // within it. With an open side, rotate between least-mixed starts,
+    // starts with one extra mixed court on each open side (its allowance)
+    // and fully random starts — random starts reach mixed arrangements a
+    // climb from a pure start can miss.
+    let courts: number[][];
+    if (attempt === 0) courts = tierSortedGrouping(engine, rng, true);
+    else if (!anyOpen || attempt % 3 === 0) courts = tierSortedGrouping(engine, rng, false);
+    else if (attempt % 3 === 1) courts = tierSortedGrouping(engine, rng, attempt % 2 === 1, openTop ? 1 : 0, openLow ? 1 : 0);
+    else courts = randomValidGrouping(engine, rng);
     const costs = courts.map((q) => bestSplits(engine, q).cost);
     const total = totalCost(costs);
 
     // First-improvement hill climb over every two-player swap between two
     // courts (swaps within a court are covered by trying all three splits).
     // Swaps that would put an A and a C on one court are skipped, so every
-    // grouping visited is valid.
-    // Every grouping visited is valid, so the climb can stop at any point:
-    // past a hard limit (a slow device, a very large session) it keeps what
-    // it has rather than overrunning.
+    // grouping visited is valid and the climb can stop at any point: past a
+    // hard limit (a slow device, a very large session) it keeps what it has
+    // rather than overrunning.
     let improved = true;
     while (improved && now() - started < budget * HARD_LIMIT_FACTOR) {
       improved = false;
@@ -796,7 +947,7 @@ function arrangeLocalSearch(engine: Engine, rng: RandomSource, options: ArrangeO
               addInto(candidate, costs[y], -1);
               addInto(candidate, cx);
               addInto(candidate, cy);
-              if (compareTuples(candidate, total) < 0) {
+              if (compareRaw(engine, candidate, total) < 0) {
                 courts[x] = qx;
                 courts[y] = qy;
                 costs[x] = cx;
@@ -811,7 +962,7 @@ function arrangeLocalSearch(engine: Engine, rng: RandomSource, options: ArrangeO
       }
     }
 
-    const cmp = bestCost ? compareTuples(total, bestCost) : -1;
+    const cmp = bestCost ? compareRaw(engine, total, bestCost) : -1;
     if (cmp < 0) {
       best = courts.map((q) => [...q]);
       bestCost = [...total];
@@ -821,9 +972,9 @@ function arrangeLocalSearch(engine: Engine, rng: RandomSource, options: ArrangeO
       if (rng() * ties < 1) best = courts.map((q) => [...q]);
     }
     // Nothing left to improve on: a zero cost is optimal.
-    if (bestCost && bestCost.every((v) => v === 0)) break;
+    if (bestCost && finalCost(engine, bestCost).every((v) => v === 0)) break;
   }
-  return { courts: materialise(engine, best!, rng), cost: bestCost!, method: 'local-search', novelty: engine.novelty };
+  return result(engine, best!, bestCost!, 'local-search', rng);
 }
 
 export function historyFromStats(ids: string[], stats: Map<string, TierPlayerStats>, latestRound: number | undefined): PairHistory {
@@ -848,25 +999,35 @@ export function arrangeMatches(
 ): Arrangement {
   if (playingIds.length % 4 !== 0) throw new Error('Playing players must fill whole courts.');
   const tiers = playingIds.map(tierOf);
-  const lean = playingIds.map((id, i) => (tiers[i] === 'B' ? Math.max(-1, Math.min(1, Math.round(options.leanOf?.(id) ?? 0))) : 0));
+  const rawLean = playingIds.map((id, i) => (tiers[i] === 'B' ? (options.leanOf?.(id) ?? null) : null));
+  const leanKnown = rawLean.map((l) => l !== null && Number.isFinite(l));
+  const lean = rawLean.map((l, i) => (leanKnown[i] ? Math.max(-1, Math.min(1, Math.round(l!))) : 0));
   const novelty = sameTierNovelty(tiers, history);
+  const exhausted = { A: novelty.A.exhausted, B: novelty.B.exhausted, C: novelty.C.exhausted };
+  const side = playingIds.map((id, i) => (tiers[i] === 'B' ? options.sideHistoryOf?.(id) : undefined));
+  const k = playingIds.length / 4;
+  const counts = { A: novelty.A.players, B: novelty.B.players, C: novelty.C.players };
   const engine: Engine = {
     ids: playingIds,
     tier: tiers,
-    lockTop: !(novelty.A.exhausted && novelty.B.exhausted),
-    lockLow: !(novelty.C.exhausted && novelty.B.exhausted),
+    exhausted,
+    bOnlyBaseline: Math.max(0, k - Math.ceil(counts.A / 4) - Math.ceil(counts.C / 4)),
+    bOnlyAllowance: exhausted.B ? Infinity : (exhausted.A && counts.A > 0 ? 1 : 0) + (exhausted.C && counts.C > 0 ? 1 : 0),
+    topGames: side.map((x) => x?.topGames ?? 0),
+    lowGames: side.map((x) => x?.lowGames ?? 0),
+    recentTop: side.map((x) => x?.recentTopGames ?? 0),
+    recentLow: side.map((x) => x?.recentLowGames ?? 0),
     novelty,
+    status: tierCombinationStatus(tiers, history),
     strength: tiers.map((t, i) => TIER_STRENGTH[t] + lean[i] / 2),
     mask: tiers.map((t) => (t === 'A' ? 1 : t === 'C' ? 2 : 0)),
     lean,
+    leanKnown,
     isB: tiers.map((t) => t === 'B'),
     history,
   };
-  const k = playingIds.length / 4;
-  const counts = { A: 0, B: 0, C: 0 };
-  for (const t of tiers) counts[t] += 1;
   if (!canFillCourts(counts.A, counts.B, counts.C, k)) throw new Error('These players cannot fill valid courts.');
-  if (k === 0) return { courts: [], cost: new Array(COST_LEVELS).fill(0), method: 'exhaustive', novelty };
+  if (k === 0) return { courts: [], cost: new Array(COST_LEVELS).fill(0), method: 'exhaustive', novelty, status: engine.status };
   const method = options.method ?? (k <= EXHAUSTIVE_MAX_COURTS ? 'exhaustive' : 'local-search');
   return method === 'exhaustive' ? arrangeExhaustive(engine, rng) : arrangeLocalSearch(engine, rng, options);
 }
@@ -892,8 +1053,9 @@ export interface GenerateTierRoundInput {
   // (TierPlayer.noByeExemption). Strict mode throws TierExemptionConflict
   // when they can't all play; callers check noByeFeasibility first.
   exemptionMode?: 'strict' | 'relaxed';
-  // Tier B performance lean by player id (see tierPerformance.ts).
-  leanOf?: (id: string) => number;
+  // Tier B performance lean by player id (see tierPerformance.ts); null =
+  // unknown (unranked, No Scoring).
+  leanOf?: (id: string) => number | null;
 }
 
 export class TierExemptionConflict extends Error {
@@ -932,7 +1094,14 @@ export function generateTierRound(input: GenerateTierRoundInput): TierRound {
     tierOf,
     historyFromStats(selection.playingIds, stats, latest),
     rng,
-    { ...input.arrangeOptions, ...(input.leanOf ? { leanOf: input.leanOf } : {}) },
+    {
+      ...input.arrangeOptions,
+      ...(input.leanOf ? { leanOf: input.leanOf } : {}),
+      sideHistoryOf: (id) => {
+        const st = stats.get(id);
+        return st && { topGames: st.topSideGames, lowGames: st.lowSideGames, recentTopGames: st.recentTopSideGames, recentLowGames: st.recentLowSideGames };
+      },
+    },
   );
 
   const courtIds = arrangement.courts
@@ -957,6 +1126,7 @@ export function generateTierRound(input: GenerateTierRoundInput): TierRound {
   };
   const exhausted = TIERS.filter((t) => arrangement.novelty[t].players > 0 && arrangement.novelty[t].exhausted);
   if (exhausted.length > 0) arrangementInfo.exhaustedTiers = exhausted;
+  if (arrangement.status.length > 0) arrangementInfo.tierStatus = arrangement.status;
   const playerTiers: Record<string, PlayerTier> = {};
   for (const id of [...selection.playingIds, ...selection.restingIds]) playerTiers[id] = tierOf(id);
 
