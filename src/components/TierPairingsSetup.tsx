@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import type { PlayerTier, TierPlayer, TierPlayerStats, TierScoreMode } from '../types';
+import type { NoByeCheck } from '../utils/tierExemptions';
+import { TierNoByeConflict } from './TierNoByeConflict';
 import { TIER_NAMES, TIERS } from '../utils/tierPairings';
 import { DEFAULT_TIER, MAX_TIER_COURTS, parseTierPlayerLines, type NewTierPlayer, type TierResult } from '../utils/tierSession';
 import { CourtNumberPicker } from './CourtNumberPicker';
@@ -94,6 +96,7 @@ interface TierPlayerBoardProps {
   stats?: Map<string, TierPlayerStats>;
   onSetTier: (id: string, tier: PlayerTier) => void;
   onSetAvailability: (id: string, available: boolean) => void;
+  onSetNoBye?: (id: string, on: boolean) => void;
   onRename: (id: string, name: string) => void;
   onRemove: (id: string) => void;
 }
@@ -101,7 +104,7 @@ interface TierPlayerBoardProps {
 // The roster in three columns — A Top / B Inbetween / C Lower — with a
 // one-tap tier switch, availability toggle and remove on every player.
 // Shared by Setup and the live Players screen.
-export function TierPlayerBoard({ players, stats, onSetTier, onSetAvailability, onRename, onRemove }: TierPlayerBoardProps) {
+export function TierPlayerBoard({ players, stats, onSetTier, onSetAvailability, onSetNoBye, onRename, onRemove }: TierPlayerBoardProps) {
   const visible = players.filter((p) => !p.removed);
   return (
     <div className="tier-board">
@@ -134,6 +137,20 @@ export function TierPlayerBoard({ players, stats, onSetTier, onSetAvailability, 
                       <input type="checkbox" checked={p.available} onChange={(e) => onSetAvailability(p.id, e.target.checked)} />
                       {p.available ? 'In' : 'Out'}
                     </label>
+                    {onSetNoBye && (
+                      <label
+                        className={p.noByeExemption ? 'tier-nobye-toggle on' : 'tier-nobye-toggle'}
+                        title="No Bye / Always Play: never given an automatic rest while a valid round exists"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={p.noByeExemption === true}
+                          onChange={(e) => onSetNoBye(p.id, e.target.checked)}
+                          aria-label={`No Bye for ${p.name}`}
+                        />
+                        No Bye
+                      </label>
+                    )}
                     <button type="button" className="tier-remove" onClick={() => onRemove(p.id)} aria-label={`Remove ${p.name}`} title="Remove">
                       ×
                     </button>
@@ -162,6 +179,9 @@ interface TierPairingsSetupProps {
   onAddPlayers: (entries: NewTierPlayer[]) => void;
   onSetTier: (id: string, tier: PlayerTier) => void;
   onSetAvailability: (id: string, available: boolean) => void;
+  onSetNoBye: (id: string, on: boolean) => void;
+  noByeCheck: NoByeCheck;
+  onStartAnyway: () => void;
   onRename: (id: string, name: string) => void;
   onRemove: (id: string) => void;
   onRemoveAll: () => void;
@@ -206,14 +226,16 @@ export function TierPairingsSetup(props: TierPairingsSetupProps) {
           <h2>Players ({visible.length})</h2>
         </div>
         <p className="hint">
-          Doubles only. A (Top) and C (Lower) players are never in the same match; B (Inbetween) players can play with
-          either. New players default to B.
+          Doubles only. A (Top) and C (Lower) players are never in the same automatic match; B (Inbetween) players can
+          play with either. New players default to B. <strong>No Bye</strong> keeps a player on court every round while a
+          valid round exists.
         </p>
         <TierAddPlayers onAddPlayers={props.onAddPlayers} started={started} />
         <TierPlayerBoard
           players={players}
           onSetTier={props.onSetTier}
           onSetAvailability={props.onSetAvailability}
+          onSetNoBye={props.onSetNoBye}
           onRename={props.onRename}
           onRemove={props.onRemove}
         />
@@ -242,6 +264,15 @@ export function TierPairingsSetup(props: TierPairingsSetupProps) {
               Start Session
             </button>
             {startError && <p className="hint error">{startError}</p>}
+            {!startError && !props.noByeCheck.ok && (
+              <TierNoByeConflict
+                conflict={props.noByeCheck.conflict}
+                players={players}
+                action="start"
+                onTurnOff={(id) => props.onSetNoBye(id, false)}
+                onGenerateAnyway={props.onStartAnyway}
+              />
+            )}
           </>
         ) : (
           <button type="button" className="cta-button start-button" onClick={props.onGoToRounds}>

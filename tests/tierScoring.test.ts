@@ -448,10 +448,14 @@ describe('End Session', () => {
 // --- Scoring never changes matchmaking --------------------------------------------------------
 
 describe('scoring is independent of matchmaking', () => {
-  it('identical sessions with different recorded results produce identical pairings', () => {
+  // Results now shape one thing only: where Tier B players are placed (see
+  // tierPerformance.ts). With no B players there is nothing for them to
+  // change, so different results must still give identical pairings —
+  // results never leak into court count, sit-outs or A/C pairings.
+  it('identical sessions with different recorded results produce identical pairings when there are no Tier B players', () => {
     const run = (resultSeed: number) => {
       const ctx = { rng: seededRandom(77), now: 0 };
-      let s = start(roster(5, 6, 7), 4, 'full-score', ctx);
+      let s = start(roster(9, 0, 9), 4, 'full-score', ctx);
       const results = seededRandom(resultSeed);
       for (let r = 0; r < 8; r++) s = playScored(s, results, ctx);
       // Pairings only — strip results and ids.

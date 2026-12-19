@@ -567,6 +567,23 @@ function App() {
     if (player && advice) setFlashMessages([`${player.name} is ${available ? 'available' : 'unavailable'}.`, advice]);
   }
 
+  // No Bye / Always Play. Like tier changes, it never rewrites the open
+  // round: a draft shows the resting player as an issue (Regenerate Round
+  // applies it); a round in play keeps going.
+  function handleTierNoBye(playerId: string, on: boolean) {
+    const player = tierPairings.players.find((p) => p.id === playerId);
+    tierPairings.setNoBye(playerId, on);
+    const round = tierPairings.currentRound;
+    if (player && on && round?.restingPlayerIds.includes(playerId)) {
+      setFlashMessages([
+        `${player.name} now has No Bye.`,
+        round.status === 'draft'
+          ? `They are sitting out Round ${round.roundNumber} — Regenerate Round or swap them in to apply it now.`
+          : `Round ${round.roundNumber} is in play and was not changed; it applies from the next round.`,
+      ]);
+    }
+  }
+
   function handleTierRemove(playerId: string) {
     const player = tierPairings.players.find((p) => p.id === playerId);
     if (tierPairings.started && !window.confirm(`Remove ${player?.name ?? 'this player'}? Their completed rounds are kept.`)) return;
@@ -915,6 +932,13 @@ function App() {
               onAddPlayers={tierPairings.addPlayers}
               onSetTier={handleTierChange}
               onSetAvailability={handleTierAvailability}
+              onSetNoBye={handleTierNoBye}
+              noByeCheck={tierPairings.noByeCheck}
+              onStartAnyway={() => {
+                const result = tierPairings.startSession(true);
+                if (result.ok) setView('tier-rounds');
+                else setFlashMessages([result.reason]);
+              }}
               onRename={tierPairings.renamePlayer}
               onRemove={handleTierRemove}
               onRemoveAll={tierPairings.removeAllPlayers}
@@ -1120,6 +1144,10 @@ function App() {
           onShowLeaderboard={() => setView('tier-leaderboard')}
           onRegenerate={tierPairings.regenerateRound}
           onSwap={tierPairings.swapPlayers}
+          onGenerateNext={tierPairings.generateNext}
+          onSetNoBye={handleTierNoBye}
+          noByeCheck={tierPairings.noByeCheck}
+          notInRound={tierPairings.notInRound}
           onManagePlayers={() => setView('tier-players')}
           onFlash={setFlashMessages}
         />
@@ -1167,8 +1195,17 @@ function App() {
           }}
           onSetTier={handleTierChange}
           onSetAvailability={handleTierAvailability}
+          onSetNoBye={handleTierNoBye}
           onRename={tierPairings.renamePlayer}
           onRemove={handleTierRemove}
+          performance={tierPairings.performance}
+          scoreMode={tierPairings.settings.scoreMode}
+          noByeCheck={tierPairings.noByeCheck}
+          onGenerateAnyway={() => {
+            const result = tierPairings.generateNext(true);
+            if (result.ok) setView('tier-rounds');
+            else setFlashMessages([result.reason]);
+          }}
         />
       )}
 

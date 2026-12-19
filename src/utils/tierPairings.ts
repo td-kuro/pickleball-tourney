@@ -7,6 +7,12 @@
 // solved completely before the next one starts, so no lower priority can
 // trade against a higher one:
 //
+//   No Bye exemptions are a hard constraint on stages 1 and 2: exempt
+//   players are lower bounds on who plays, and when no valid round can
+//   seat them all the engine reports the conflict instead of resting one
+//   (see tierExemptions.ts) — unless the organiser explicitly asks it to
+//   generate anyway, which is recorded on the round.
+//
 //   1. Court count (maxValidMatches) — exact. Matches split into "top-side"
 //      courts (A and B only) and "lower-side" courts (C and B only); pure-B
 //      courts can count as either. With a/b/c playing players of each tier,
@@ -19,8 +25,9 @@
 //      most-due players in each tier rest; the splits are compared
 //      lexicographically on fairness (see restKey).
 //   3. Who plays with/against whom (arrangeMatches) — partner repeats, then
-//      opponent repeats, then tier balance, compared as a tuple (never
-//      summed with weights). Exhaustive for up to 3 courts; above that a
+//      opponent repeats, then same-tier composition, then Tier B performance
+//      lean, then team balance, compared as a tuple (never summed with
+//      weights). Exhaustive for up to 3 courts; above that a
 //      randomised local search with restarts and a time budget. Every
 //      candidate it ever holds is valid, so the fallback can only be less
 //      varied, never invalid, and the round records which method ran.
@@ -79,16 +86,31 @@ export function maxValidMatches(a: number, b: number, c: number, courts: number)
   return 0;
 }
 
-// Every (a', b', c') playing mix that fills exactly k valid courts.
-function playingMixesFor(a: number, b: number, c: number, k: number): [number, number, number][] {
+// Minimum players of each tier that must play (No Bye exemptions).
+export type TierFloor = [number, number, number];
+const NO_FLOOR: TierFloor = [0, 0, 0];
+
+// Every (a', b', c') playing mix that fills exactly k valid courts and
+// seats at least `floor` players of each tier.
+export function playingMixesFor(a: number, b: number, c: number, k: number, floor: TierFloor = NO_FLOOR): [number, number, number][] {
   const mixes: [number, number, number][] = [];
-  for (let pa = 0; pa <= Math.min(a, 4 * k); pa++) {
-    for (let pc = 0; pc <= Math.min(c, 4 * k - pa); pc++) {
+  for (let pa = floor[0]; pa <= Math.min(a, 4 * k); pa++) {
+    for (let pc = floor[2]; pc <= Math.min(c, 4 * k - pa); pc++) {
       const pb = 4 * k - pa - pc;
-      if (pb <= b && canFillCourts(pa, pb, pc, k)) mixes.push([pa, pb, pc]);
+      if (pb >= floor[1] && pb <= b && canFillCourts(pa, pb, pc, k)) mixes.push([pa, pb, pc]);
     }
   }
   return mixes;
+}
+
+// The most courts that can be filled while every exempt player plays
+// (0 if none can — see tierExemptions.ts for the organiser-facing check).
+export function maxValidMatchesWithFloor(a: number, b: number, c: number, courts: number, floor: TierFloor): number {
+  const upper = Math.max(0, Math.min(Math.floor(courts), Math.floor((a + b + c) / 4)));
+  for (let k = upper; k > 0; k--) {
+    if (playingMixesFor(a, b, c, k, floor).length > 0) return k;
+  }
+  return 0;
 }
 
 // --- History ------------------------------------------------------------------
@@ -189,13 +211,17 @@ export function computeTierStats(players: TierPlayer[], rounds: TierRound[]): Ma
 //       instead of looking "owed" a long run of byes;
 //   [3] random — breaks exact ties so equal players don't always rest in
 //       roster order.
-type RestKey = [number, number, number, number];
+// All preceded by a No Bye flag (1 = exempt, never due). In strict mode the
+// tier floors already keep exempt players on court; in relaxed mode (the
+// organiser chose to generate anyway) it makes them the last to rest.
+type RestKey = [number, number, number, number, number];
+const RANDOM_KEY_INDEX = 4;
 
-function restKey(stats: TierPlayerStats | undefined, anyCompleted: boolean, rng: RandomSource): RestKey {
+function restKey(stats: TierPlayerStats | undefined, anyCompleted: boolean, rng: RandomSource, exempt: boolean): RestKey {
   const s = stats ?? emptyStats('');
   const fresh = anyCompleted && s.eligibleRounds === 0 ? 1 : 0;
   const surplus = Math.round((s.roundsSatOut - s.expectedSitOuts) * 1000);
-  return [s.consecutiveSitOuts, fresh, surplus, rng()];
+  return [exempt ? 1 : 0, s.consecutiveSitOuts, fresh, surplus, rng()];
 }
 
 function compareTuples(x: readonly number[], y: readonly number[]): number {
@@ -209,6 +235,20 @@ export interface RestSelection {
   playingIds: string[];
   restingIds: string[];
   maxMatches: number;
+  // No Bye players who are resting (only ever non-empty in relaxed mode).
+  restingExemptIds: string[];
+  // Strict mode only: true when no valid round seats every eligible No Bye
+  // player — nothing is selected and the caller must report it.
+  exemptionConflict: boolean;
+}
+
+export interface RestOptions {
+  // Ids of No Bye players. Unavailable ones are ignored (not eligible).
+  exemptIds?: ReadonlySet<string>;
+  // 'strict' (default): exempt players must all play, or nothing is
+  // generated. 'relaxed': the organiser confirmed generating anyway —
+  // exempt players are rested only when unavoidable.
+  exemptionMode?: 'strict' | 'relaxed';
 }
 
 // Picks who plays so the maximum number of courts is filled and sit-outs go
@@ -223,19 +263,46 @@ export function selectRestingPlayers(
   courts: number,
   rng: RandomSource,
   anyCompleted: boolean,
+  options: RestOptions = {},
 ): RestSelection {
+  const exemptIds = options.exemptIds ?? new Set<string>();
+  const strict = (options.exemptionMode ?? 'strict') === 'strict';
   const byTier: Record<PlayerTier, { player: TierPlayer; key: RestKey }[]> = { A: [], B: [], C: [] };
-  for (const player of eligible) byTier[player.tier].push({ player, key: restKey(stats.get(player.id), anyCompleted, rng) });
+  for (const player of eligible) byTier[player.tier].push({ player, key: restKey(stats.get(player.id), anyCompleted, rng, exemptIds.has(player.id)) });
   for (const tier of TIERS) byTier[tier].sort((x, y) => compareTuples(x.key, y.key));
 
   const a = byTier.A.length;
   const b = byTier.B.length;
   const c = byTier.C.length;
-  const k = maxValidMatches(a, b, c, courts);
-  if (k === 0) return { playingIds: [], restingIds: eligible.map((p) => p.id), maxMatches: 0 };
+  const floor = TIERS.map((t) => byTier[t].filter((e) => e.key[0] === 1).length) as TierFloor;
+  const empty = (conflict: boolean): RestSelection => ({
+    playingIds: [],
+    restingIds: conflict ? [] : eligible.map((p) => p.id),
+    maxMatches: 0,
+    restingExemptIds: conflict ? [] : eligible.filter((p) => exemptIds.has(p.id)).map((p) => p.id),
+    exemptionConflict: conflict,
+  });
+  let k: number;
+  let mixes: [number, number, number][];
+  if (strict && floor.some((f) => f > 0)) {
+    // Hard constraint first: the most courts that still seat every exempt
+    // player. None at all → the organiser has to resolve it.
+    k = maxValidMatchesWithFloor(a, b, c, courts, floor);
+    if (k === 0) return empty(true);
+    mixes = playingMixesFor(a, b, c, k, floor);
+  } else {
+    k = maxValidMatches(a, b, c, courts);
+    if (k === 0) return empty(false);
+    mixes = playingMixesFor(a, b, c, k);
+  }
 
-  let best: { rest: [number, number, number]; vector: RestKey[] } | null = null;
-  for (const [pa, pb, pc] of playingMixesFor(a, b, c, k)) {
+  // Splits are compared on fairness first (every key element except the
+  // random one); only when that is a genuine tie — e.g. round 1, when
+  // everyone is equally due — does the split needing the fewest B players
+  // on A/C courts win (same-tier preference, below fairness); the random
+  // draw breaks whatever is left.
+  let best: { rest: [number, number, number]; vector: RestKey[]; fair: number[][]; mixing: number } | null = null;
+  for (const [pa, pb, pc] of mixes) {
     const rest: [number, number, number] = [a - pa, b - pb, c - pc];
     const restingKeys = [
       ...byTier.A.slice(0, rest[0]),
@@ -244,7 +311,14 @@ export function selectRestingPlayers(
     ].map((e) => e.key);
     // Least-due rester first: that is the comparison that matters most.
     restingKeys.sort((x, y) => compareTuples(y, x));
-    if (!best || compareKeyVectors(restingKeys, best.vector) < 0) best = { rest, vector: restingKeys };
+    const fair = restingKeys.map((key) => key.slice(0, RANDOM_KEY_INDEX)).sort((x, y) => compareTuples(y, x));
+    const candidate = { rest, vector: restingKeys, fair, mixing: minimumTierMixing(pa, pc) };
+    if (!best) {
+      best = candidate;
+      continue;
+    }
+    const cmp = compareKeyVectors(fair, best.fair) || candidate.mixing - best.mixing || compareKeyVectors(restingKeys, best.vector);
+    if (cmp < 0) best = candidate;
   }
   const rest = best!.rest;
   const restingIds = TIERS.flatMap((tier, i) => byTier[tier].slice(0, rest[i]).map((e) => e.player.id));
@@ -253,10 +327,12 @@ export function selectRestingPlayers(
     playingIds: eligible.filter((p) => !resting.has(p.id)).map((p) => p.id),
     restingIds,
     maxMatches: k,
+    restingExemptIds: restingIds.filter((id) => exemptIds.has(id)),
+    exemptionConflict: false,
   };
 }
 
-function compareKeyVectors(x: RestKey[], y: RestKey[]): number {
+function compareKeyVectors(x: readonly (readonly number[])[], y: readonly (readonly number[])[]): number {
   for (let i = 0; i < Math.min(x.length, y.length); i++) {
     const cmp = compareTuples(x[i], y[i]);
     if (cmp !== 0) return cmp;
@@ -273,8 +349,15 @@ function compareKeyVectors(x: RestKey[], y: RestKey[]): number {
 //   [1] partnerships that also partnered in the latest completed round;
 //   [2] Σ (times already opposed)² over the four opponent pairs;
 //   [3] opponent pairs that also met in the latest completed round;
-//   [4] tier-strength difference between the two teams (balance).
-export const COST_LEVELS = 5;
+//   [4] same-tier composition: B players on a court that has A or C
+//       players (0 for AAAA, BBBB, CCCC; 1 for AAAB; 2 for AABB). The
+//       minimum for a set of players is exactly the B players needed to
+//       complete the A and C courts (see minimumTierMixing);
+//   [5] Tier B performance lean: for each B player, the squared distance
+//       between their lean (+1 higher-performing, 0 mid/unranked, -1
+//       lower) and the court's side (+1 has A, 0 all-B, -1 has C);
+//   [6] team strength difference (balance) — A 3, B 2 (±0.5 by lean), C 1.
+export const COST_LEVELS = 7;
 export type ArrangementCost = number[];
 
 export interface PairHistory {
@@ -295,7 +378,29 @@ interface Engine {
   strength: number[];
   // bit 1 = A, bit 2 = C, per player index
   mask: number[];
+  // Tier B performance lean per player index (0 for A and C players).
+  lean: number[];
+  isB: boolean[];
   history: PairHistory;
+}
+
+// Levels [4] and [5] depend only on who is on the court, not the split.
+function courtTierCosts(engine: Engine, q: number[]): [number, number] {
+  const m = courtMask(engine, q);
+  const side = m & 1 ? 1 : m & 2 ? -1 : 0;
+  let mixing = 0;
+  let lean = 0;
+  for (const i of q) {
+    if (!engine.isB[i]) continue;
+    if (side !== 0) mixing += 1;
+    // Squared, so the cost rises faster the further a player is from
+    // their side: a higher-performing B on a Lower court (4) costs more
+    // than a neutral B there plus the strong one on an all-B court
+    // (1 + 1). With plain distance both cost 2 and performance had no say.
+    const d = engine.lean[i] - side;
+    lean += d * d;
+  }
+  return [mixing, lean];
 }
 
 function splitCost(engine: Engine, q: number[], split: [number, number, number, number]): ArrangementCost {
@@ -312,11 +417,14 @@ function splitCost(engine: Engine, q: number[], split: [number, number, number, 
       if (h.opponentLast(i, j)) oppLast += 1;
     }
   }
+  const [mixing, lean] = courtTierCosts(engine, q);
   return [
     p1 * p1 + p2 * p2,
     (h.partnerLast(w, x) ? 1 : 0) + (h.partnerLast(y, z) ? 1 : 0),
     opp,
     oppLast,
+    mixing,
+    lean,
     Math.abs(engine.strength[w] + engine.strength[x] - engine.strength[y] - engine.strength[z]),
   ];
 }
@@ -368,6 +476,8 @@ const LOCAL_SEARCH_TIME_BUDGET_MS = 120;
 const HARD_LIMIT_FACTOR = 3;
 
 export interface ArrangeOptions {
+  // Tier B performance lean (+1 / 0 / -1) by player id; absent = neutral.
+  leanOf?: (id: string) => number;
   // Tests: force the local search even for small rounds.
   method?: 'exhaustive' | 'local-search';
   restarts?: number;
@@ -479,6 +589,41 @@ function randomValidGrouping(engine: Engine, rng: RandomSource): number[][] {
   return courts;
 }
 
+// The least-mixed grouping: ceil(a/4) Top-side courts and ceil(c/4)
+// Lower-side courts, the B players needed to complete them chosen by lean
+// (strongest to the Top side, weakest to the Lower side, random among
+// equals), and every other B player on all-B courts. Its level-[4] cost is
+// the minimum possible, so the local search starts from the right
+// composition and only has to trade within it.
+function tierSortedGrouping(engine: Engine, rng: RandomSource): number[][] {
+  const k = engine.ids.length / 4;
+  const as: number[] = [];
+  const bs: number[] = [];
+  const cs: number[] = [];
+  engine.mask.forEach((m, i) => (m === 1 ? as : m === 2 ? cs : bs).push(i));
+  shuffleInPlace(as, rng);
+  shuffleInPlace(cs, rng);
+  shuffleInPlace(bs, rng).sort((x, y) => engine.lean[y] - engine.lean[x]);
+  const top = Math.ceil(as.length / 4);
+  const low = Math.ceil(cs.length / 4);
+  if (top + low > k) return randomValidGrouping(engine, rng);
+  const topNeed = 4 * top - as.length;
+  const lowNeed = 4 * low - cs.length;
+  const topSeats = [...as, ...bs.slice(0, topNeed)];
+  const lowSeats = [...cs, ...bs.slice(bs.length - lowNeed)];
+  const middle = shuffleInPlace(bs.slice(topNeed, bs.length - lowNeed), rng);
+  const seats = [...topSeats, ...middle, ...lowSeats];
+  const courts: number[][] = [];
+  for (let i = 0; i < k; i++) courts.push(seats.slice(i * 4, i * 4 + 4));
+  return courts;
+}
+
+// The fewest B players that must sit on A or C courts for this playing
+// mix — the best possible level-[4] cost (b is implied: 4k − a − c).
+export function minimumTierMixing(a: number, c: number): number {
+  return 4 * Math.ceil(a / 4) - a + (4 * Math.ceil(c / 4) - c);
+}
+
 function now(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
@@ -493,7 +638,11 @@ function arrangeLocalSearch(engine: Engine, rng: RandomSource, options: ArrangeO
 
   for (let attempt = 0; attempt < restarts; attempt++) {
     if (attempt > 0 && now() - started > budget) break;
-    const courts = randomValidGrouping(engine, rng);
+    // One start from the least-mixed composition (so same-tier courts are
+    // always within reach), every other start fully random. Seeding more
+    // starts that way was measured to narrow the search and cost partner
+    // variety — a higher priority than tier composition.
+    const courts = attempt === 0 ? tierSortedGrouping(engine, rng) : randomValidGrouping(engine, rng);
     const costs = courts.map((q) => bestSplits(engine, q).cost);
     const total = totalCost(costs);
 
@@ -576,10 +725,13 @@ export function arrangeMatches(
 ): Arrangement {
   if (playingIds.length % 4 !== 0) throw new Error('Playing players must fill whole courts.');
   const tiers = playingIds.map(tierOf);
+  const lean = playingIds.map((id, i) => (tiers[i] === 'B' ? Math.max(-1, Math.min(1, Math.round(options.leanOf?.(id) ?? 0))) : 0));
   const engine: Engine = {
     ids: playingIds,
-    strength: tiers.map((t) => TIER_STRENGTH[t]),
+    strength: tiers.map((t, i) => TIER_STRENGTH[t] + lean[i] / 2),
     mask: tiers.map((t) => (t === 'A' ? 1 : t === 'C' ? 2 : 0)),
+    lean,
+    isB: tiers.map((t) => t === 'B'),
     history,
   };
   const k = playingIds.length / 4;
@@ -608,6 +760,19 @@ export interface GenerateTierRoundInput {
   // Physical court numbers in use; match i is played on courtNumbers[i - 1].
   // Without them, match i is shown as Court i.
   courtNumbers?: number[];
+  // No Bye handling — see RestOptions. Exempt players come from the roster
+  // (TierPlayer.noByeExemption). Strict mode throws TierExemptionConflict
+  // when they can't all play; callers check noByeFeasibility first.
+  exemptionMode?: 'strict' | 'relaxed';
+  // Tier B performance lean by player id (see tierPerformance.ts).
+  leanOf?: (id: string) => number;
+}
+
+export class TierExemptionConflict extends Error {
+  constructor() {
+    super('No valid round seats every available No Bye player.');
+    this.name = 'TierExemptionConflict';
+  }
 }
 
 export function eligibleTierPlayers(players: TierPlayer[]): TierPlayer[] {
@@ -626,7 +791,12 @@ export function generateTierRound(input: GenerateTierRoundInput): TierRound {
   const stats = computeTierStats(players, rounds);
   const completed = completedTierRounds(rounds);
   const latest = completed.length > 0 ? completed[completed.length - 1].roundNumber : undefined;
-  const selection = selectRestingPlayers(eligible, stats, numberOfCourts, rng, completed.length > 0);
+  const exemptIds = new Set(eligible.filter((p) => p.noByeExemption).map((p) => p.id));
+  const selection = selectRestingPlayers(eligible, stats, numberOfCourts, rng, completed.length > 0, {
+    exemptIds,
+    exemptionMode: input.exemptionMode,
+  });
+  if (selection.exemptionConflict) throw new TierExemptionConflict();
   const tierById = new Map(players.map((p) => [p.id, p.tier]));
   const tierOf = (id: string) => tierById.get(id)!;
   const arrangement = arrangeMatches(
@@ -634,7 +804,7 @@ export function generateTierRound(input: GenerateTierRoundInput): TierRound {
     tierOf,
     historyFromStats(selection.playingIds, stats, latest),
     rng,
-    input.arrangeOptions,
+    { ...input.arrangeOptions, ...(input.leanOf ? { leanOf: input.leanOf } : {}) },
   );
 
   const courtIds = arrangement.courts
@@ -655,6 +825,7 @@ export function generateTierRound(input: GenerateTierRoundInput): TierRound {
     method: arrangement.method,
     maxMatches: selection.maxMatches,
     tierLimitedSitOuts: 4 * (upperBound - selection.maxMatches),
+    ...(selection.restingExemptIds.length > 0 ? { exemptionOverrideIds: selection.restingExemptIds } : {}),
   };
   const playerTiers: Record<string, PlayerTier> = {};
   for (const id of [...selection.playingIds, ...selection.restingIds]) playerTiers[id] = tierOf(id);
@@ -691,7 +862,8 @@ export function matchPlayerIds(match: TierMatch): string[] {
 }
 
 // Every hard rule, checked against the roster as it is now (current tiers
-// and availability). Used after every manual swap, by the tests, and as a
+// and availability). The A/C rule is checked only on automatic matches —
+// a manualOverride match is the organiser's decision. Used after every manual swap, by the tests, and as a
 // warning on the current round when a live tier/availability change has
 // made a saved round conflict.
 export function validateTierRound(round: TierRound, players: TierPlayer[], numberOfCourts: number): string[] {
@@ -714,8 +886,9 @@ export function validateTierRound(round: TierRound, players: TierPlayer[], numbe
       if (!player) issues.push(`${label} has an unknown player.`);
       else if (!player.available || player.removed) issues.push(`${player.name} is unavailable but assigned to ${label}.`);
     }
+    // A/C is an automatic rule: a match the organiser set by hand stands.
     const tiers = ids.map((id) => byId.get(id)?.tier).filter((t): t is PlayerTier => t !== undefined);
-    if (!isValidTierMix(tiers)) issues.push(`${label} mixes Top (A) and Lower (C) players.`);
+    if (!match.manualOverride && !isValidTierMix(tiers)) issues.push(`${label} mixes Top (A) and Lower (C) players.`);
   }
   for (const id of round.restingPlayerIds) {
     if (seen.has(id)) issues.push(`${name(id)} is both playing and sitting out.`);
@@ -758,7 +931,21 @@ export function describeTierMatch(match: TierMatch, players: TierPlayer[]): stri
 }
 
 export type TierSwapPlan =
-  | { ok: true; round: TierRound; summary: string; before: string[]; after: string[] }
+  | {
+      ok: true;
+      // 'swap': two players in the round trade places. 'replace': a player
+      // not in the round (e.g. a late arrival) takes someone's place.
+      kind: 'swap' | 'replace';
+      round: TierRound;
+      summary: string;
+      before: string[];
+      after: string[];
+      // Automatic rules this manual change overrides (shown in the preview
+      // and logged) — e.g. a match that now mixes Top (A) and Lower (C).
+      overrides: string[];
+      // No Bye players this change would put on rest (needs confirmation).
+      restsExempt: string[];
+    }
   | { ok: false; reason: string };
 
 function placeAt(round: TierRound, slot: TierSlot, playerId: string) {
@@ -772,30 +959,61 @@ function placeAt(round: TierRound, slot: TierSlot, playerId: string) {
   round.matches[slot.matchIndex] = slot.team === 'A' ? { ...match, teamAPlayerIds: ids } : { ...match, teamBPlayerIds: ids };
 }
 
-// Swaps any two players in an unplayed (draft or active) round: court ↔
-// court, within one court (changes partners), or court ↔ sitting out.
-// Moving a player to another court is a swap with someone there, since
-// every court must keep exactly four. Returns the new round only if every
-// hard rule still holds against the current roster.
+const usable = (p: TierPlayer | undefined): boolean => p !== undefined && p.available && !p.removed;
+
+// Manual override. Swaps any two players in an unplayed (draft or active)
+// round — court ↔ court, within one court (changes partners), court ↔
+// sitting out — or replaces a player with an available player who is not in
+// the round at all. Moving a player to another court is a swap with someone
+// there, since every court keeps exactly four.
+//
+// The organiser's choice takes precedence over every automatic matchmaking
+// rule: A/C separation, same-tier preference, Tier B performance, repeat
+// partners/opponents and bye rotation are NOT enforced here. Each touched
+// match is marked manualOverride so nothing re-applies those rules to it.
+// Data integrity still is: four distinct real players per match, nobody
+// twice in a round, no unavailable player put on a court, completed rounds
+// locked, and no recorded result moved onto other players (correct or clear
+// it first).
 export function planTierSwap(round: TierRound, playerAId: string, playerBId: string, players: TierPlayer[]): TierSwapPlan {
-  if (round.status === 'completed') return { ok: false, reason: 'Completed rounds cannot be changed.' };
+  if (round.status === 'completed') return { ok: false, reason: 'Completed rounds cannot be changed. Use Correct Result to fix a recorded result.' };
   if (playerAId === playerBId) return { ok: false, reason: 'Pick two different players.' };
-  const slotA = findTierSlot(round, playerAId);
-  const slotB = findTierSlot(round, playerBId);
   const byId = new Map(players.map((p) => [p.id, p]));
-  const nameA = byId.get(playerAId)?.name ?? playerAId;
-  const nameB = byId.get(playerBId)?.name ?? playerBId;
-  if (!slotA || !slotB) return { ok: false, reason: 'Both players must be in this round (on a court or sitting out).' };
-  if (slotA.kind === 'resting' && slotB.kind === 'resting') return { ok: false, reason: `${nameA} and ${nameB} are both sitting out — swapping them changes nothing.` };
-  if (slotA.kind === 'court' && slotB.kind === 'court' && slotA.matchIndex === slotB.matchIndex && slotA.team === slotB.team) {
+  let slotA = findTierSlot(round, playerAId);
+  let slotB = findTierSlot(round, playerBId);
+  let aId = playerAId;
+  let bId = playerBId;
+  // Replacement: exactly one of them is outside the round. Normalise so A
+  // is the one in the round and B the incoming player.
+  if (!slotA && slotB) {
+    [aId, bId] = [bId, aId];
+    [slotA, slotB] = [slotB, slotA];
+  }
+  const nameA = byId.get(aId)?.name ?? aId;
+  const nameB = byId.get(bId)?.name ?? bId;
+  if (!slotA) return { ok: false, reason: 'At least one of the players must be in this round (on a court or sitting out).' };
+  const kind: 'swap' | 'replace' = slotB ? 'swap' : 'replace';
+  if (kind === 'replace') {
+    const incoming = byId.get(bId);
+    if (!incoming) return { ok: false, reason: 'That player is not on the roster.' };
+    if (!usable(incoming)) return { ok: false, reason: `${incoming.name} is unavailable — mark them available first.` };
+    if (slotA.kind === 'resting') return { ok: false, reason: `${nameA} is sitting out — put ${nameB} on a court by swapping with someone playing.` };
+  }
+  if (slotB && slotA.kind === 'resting' && slotB.kind === 'resting') {
+    return { ok: false, reason: `${nameA} and ${nameB} are both sitting out — swapping them changes nothing.` };
+  }
+  if (slotB && slotA.kind === 'court' && slotB.kind === 'court' && slotA.matchIndex === slotB.matchIndex && slotA.team === slotB.team) {
     return { ok: false, reason: `${nameA} and ${nameB} are already partners — swapping them changes nothing.` };
   }
 
   // A recorded result belongs to the four players who played it; moving
   // someone onto or off that court would hand it to the wrong people.
   for (const slot of [slotA, slotB]) {
-    if (slot.kind === 'court' && round.matches[slot.matchIndex].result) {
-      return { ok: false, reason: `${matchCourtLabel(round.matches[slot.matchIndex])} already has a result. Clear the result before swapping players there.` };
+    if (slot?.kind === 'court' && round.matches[slot.matchIndex].result) {
+      return {
+        ok: false,
+        reason: `${matchCourtLabel(round.matches[slot.matchIndex])} already has a result. Correct or clear that result first — a recorded result is never moved to other players.`,
+      };
     }
   }
 
@@ -806,56 +1024,89 @@ export function planTierSwap(round: TierRound, playerAId: string, playerBId: str
     playerTiers: { ...round.playerTiers },
     manuallyAdjusted: true,
   };
-  placeAt(next, slotA, playerBId);
-  placeAt(next, slotB, playerAId);
+  const toRest: string[] = [];
+  if (slotB) {
+    placeAt(next, slotA, bId);
+    placeAt(next, slotB, aId);
+    if (slotB.kind === 'resting') toRest.push(aId);
+    if (slotA.kind === 'resting') toRest.push(bId);
+  } else {
+    placeAt(next, slotA, bId);
+    // The replaced player sits out if they are still here; someone who has
+    // left (unavailable) simply leaves the round — not counted as a bye.
+    if (usable(byId.get(aId))) {
+      next.restingPlayerIds.push(aId);
+      toRest.push(aId);
+    }
+  }
 
-  // Only the courts this swap touched are checked against the hard rules —
-  // an unrelated pre-existing conflict (e.g. from a later tier change) must
-  // not block a swap that fixes or doesn't touch it.
   const touched = new Set<number>();
-  for (const slot of [slotA, slotB]) if (slot.kind === 'court') touched.add(slot.matchIndex);
+  for (const slot of [slotA, slotB]) if (slot?.kind === 'court') touched.add(slot.matchIndex);
   for (const m of touched) {
     const match = next.matches[m];
     const ids = matchPlayerIds(match);
+    if (new Set(ids).size !== 4) return { ok: false, reason: `${matchCourtLabel(match)} would not have four different players.` };
     for (const id of ids) {
       const p = byId.get(id);
-      if (!p || !p.available || p.removed) {
-        return { ok: false, reason: `${p?.name ?? 'That player'} is unavailable and can't be put on ${matchCourtLabel(match)}.` };
+      if (!p) return { ok: false, reason: `${matchCourtLabel(match)} would have an unknown player.` };
+      // Someone already on this court who has since become unavailable may
+      // stay (the organiser swaps them out when ready); only players being
+      // moved ONTO a court must be available.
+      if (!usable(p) && (id === aId || id === bId)) {
+        return { ok: false, reason: `${p.name} is unavailable and can't be put on ${matchCourtLabel(match)}.` };
       }
     }
-    if (!isValidTierMix(ids.map((id) => byId.get(id)!.tier))) {
-      return { ok: false, reason: `Not allowed: ${matchCourtLabel(match)} would have Top (A) and Lower (C) players in the same match.` };
-    }
+    next.matches[m] = { ...match, manualOverride: true };
   }
   const allIds = [...next.matches.flatMap(matchPlayerIds), ...next.restingPlayerIds];
-  if (new Set(allIds).size !== allIds.length) return { ok: false, reason: 'That swap would assign a player twice.' };
+  if (new Set(allIds).size !== allIds.length) return { ok: false, reason: 'That change would assign a player twice.' };
 
-  // The round's tier snapshot is refreshed for everyone on the courts this
-  // swap touched (exactly the courts just validated against live tiers),
-  // plus both swapped players. Refreshing only the two swapped players
-  // could leave a courtmate's stale tier from before a live tier change,
-  // making history show an A/C court that was valid when played.
-  const refresh = new Set<string>([playerAId, playerBId]);
+  // Tier snapshot refreshed for everyone on the touched courts plus both
+  // players, so history shows the tiers that applied when it was played.
+  const refresh = new Set<string>([aId, bId]);
   for (const m of touched) for (const id of matchPlayerIds(next.matches[m])) refresh.add(id);
   for (const id of refresh) {
     const tier = byId.get(id)?.tier;
     if (tier) next.playerTiers[id] = tier;
   }
 
+  // No Bye: who this change rests, and the round's record of deliberate
+  // rests (someone moved back onto a court no longer needs one).
+  const restsExempt = toRest.filter((id) => byId.get(id)?.noByeExemption);
+  const manualRest = new Set((round.manualRestIds ?? []).filter((id) => next.restingPlayerIds.includes(id)));
+  for (const id of restsExempt) manualRest.add(id);
+  if (manualRest.size > 0) next.manualRestIds = [...manualRest];
+  else delete next.manualRestIds;
+
+  const overrides: string[] = [];
+  for (const m of touched) {
+    const match = next.matches[m];
+    const tiers = matchPlayerIds(match).map((id) => byId.get(id)!.tier);
+    if (!isValidTierMix(tiers)) overrides.push(`${matchCourtLabel(match)} will mix Top (A) and Lower (C) players.`);
+  }
+  for (const id of restsExempt) overrides.push(`${byId.get(id)!.name} has No Bye but will sit out this round.`);
+
   const changed = [...touched].sort((x, y) => x - y);
   const before = changed.map((m) => describeTierMatch(round.matches[m], players));
   const after = changed.map((m) => describeTierMatch(next.matches[m], players));
-  if (slotA.kind === 'resting' || slotB.kind === 'resting') {
+  if (kind === 'swap' && (slotA.kind === 'resting' || slotB!.kind === 'resting')) {
     const resting = slotA.kind === 'resting' ? nameA : nameB;
     const playing = slotA.kind === 'resting' ? nameB : nameA;
     after.push(`Sitting out: ${playing} (instead of ${resting})`);
   }
+  if (kind === 'replace') after.push(toRest.length > 0 ? `Sitting out: ${nameA}` : `${nameA} leaves this round (unavailable)`);
   return {
     ok: true,
+    kind,
     round: next,
-    summary: `${nameA} (${describeTierSlot(round, slotA)}) ↔ ${nameB} (${describeTierSlot(round, slotB)})`,
+    summary:
+      kind === 'swap'
+        ? `${nameA} (${describeTierSlot(round, slotA)}) ↔ ${nameB} (${describeTierSlot(round, slotB!)})`
+        : `${nameA} (${describeTierSlot(round, slotA)}) with ${nameB}`,
     before,
     after,
+    overrides,
+    restsExempt,
   };
 }
 
