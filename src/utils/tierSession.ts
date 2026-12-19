@@ -21,6 +21,8 @@ import type {
 } from '../types';
 import { adjustCourtNumbers, cleanCourtNumbers, defaultCourtNumbers, formatCourtList, resolveCourtNumbers, sameCourtNumbers } from './courtNumbers';
 import { buildFinalStandings, buildTierResult, describeResult, sameResult, type ResultInput } from './tierLeaderboard';
+import { noByeFeasibility, type NoByeConflict } from './tierExemptions';
+import { computeTierPerformance, performanceLean } from './tierPerformance';
 import {
   generateTierRound,
   makeTierId,
@@ -99,6 +101,7 @@ function normalizePlayer(raw: unknown): TierPlayer | null {
     available: raw.available !== false,
   };
   if (typeof raw.joinedAtRound === 'number') player.joinedAtRound = raw.joinedAtRound;
+  if (raw.noByeExemption === true) player.noByeExemption = true;
   if (raw.removed === true) {
     player.removed = true;
     player.available = false;
@@ -125,13 +128,18 @@ function normalizeRound(raw: unknown): TierRound | null {
     delete legacy.courtName;
     if (typeof match.physicalCourt !== 'number' || !Number.isInteger(match.physicalCourt) || match.physicalCourt < 1) delete match.physicalCourt;
     if (match.result !== undefined && !isValidResult(match.result)) delete match.result;
+    if (match.manualOverride !== true) delete match.manualOverride;
     return match;
   });
   const resting = Array.isArray(raw.restingPlayerIds) ? raw.restingPlayerIds.filter((x): x is string => typeof x === 'string') : [];
   const playerTiers: Record<string, PlayerTier> = {};
   if (isObject(raw.playerTiers)) for (const [id, t] of Object.entries(raw.playerTiers)) if (isTier(t)) playerTiers[id] = t;
+  const manualRest = Array.isArray(raw.manualRestIds) ? raw.manualRestIds.filter((x): x is string => typeof x === 'string') : [];
+  const { manualRestIds: _mr, ...rest } = raw as unknown as TierRound;
+  void _mr;
   return {
-    ...(raw as unknown as TierRound),
+    ...rest,
+    ...(manualRest.length > 0 ? { manualRestIds: manualRest } : {}),
     matches: cleanMatches,
     restingPlayerIds: resting,
     playerTiers,
@@ -356,6 +364,27 @@ export function setTierPlayerAvailability(session: TierSession, playerId: string
   return withEvent(next, ctx, 'availability-changed', `${player.name} is ${available ? 'available again' : 'unavailable'}.`, { playerId });
 }
 
+// No Bye / Always Play. Saved straight away and used by every automatic
+// round generated from now on; it stays on until the organiser turns it
+// off (unavailability, tier changes and manual rests never clear it). The
+// open round is not rewritten — openTierRoundIssues flags a No Bye player
+// who is resting in a draft, and Regenerate Round applies it.
+export function setTierPlayerNoBye(session: TierSession, playerId: string, on: boolean, ctx: TierContext = {}): TierSession {
+  if (ended(session)) return session;
+  const player = session.players.find((p) => p.id === playerId);
+  if (!player || player.removed || (player.noByeExemption === true) === on) return session;
+  const players = session.players.map((p) => {
+    if (p.id !== playerId) return p;
+    if (on) return { ...p, noByeExemption: true };
+    const { noByeExemption: _n, ...rest } = p;
+    void _n;
+    return rest;
+  });
+  const next = { ...session, players };
+  if (!session.started) return next;
+  return withEvent(next, ctx, 'no-bye-changed', `${player.name}: No Bye ${on ? 'turned on' : 'turned off'}.`, { playerId });
+}
+
 function playerAppearsIn(round: TierRound, playerId: string): boolean {
   return round.restingPlayerIds.includes(playerId) || round.matches.some((m) => [...m.teamAPlayerIds, ...m.teamBPlayerIds].includes(playerId));
 }
@@ -364,7 +393,7 @@ export type TierResult =
   | { ok: true; session: TierSession; message?: string }
   // missingResults: the action needs the organiser to confirm continuing
   // with that many unrecorded matches (pass allowMissingResults).
-  | { ok: false; reason: string; missingResults?: number };
+  | { ok: false; reason: string; missingResults?: number; exemptionConflict?: NoByeConflict };
 
 export const SESSION_ENDED_REASON = 'This session has ended. Reset to start a new one.';
 
@@ -596,46 +625,76 @@ export function canStartTierSession(session: TierSession): { ok: true } | { ok: 
   return { ok: true };
 }
 
-function generateInto(session: TierSession, roundNumber: number, ctx: TierContext): TierRound {
-  return generateTierRound({
-    players: session.players,
-    rounds: session.rounds.filter((r) => r.status === 'completed'),
-    numberOfCourts: session.settings.numberOfCourts,
-    courtNumbers: session.settings.courtNumbers,
-    roundNumber,
-    rng: ctx.rng ?? Math.random,
-    nowMs: ctxNow(ctx),
-    arrangeOptions: ctx.arrangeOptions,
-  });
+export interface GenerateContext extends TierContext {
+  // The organiser confirmed generating although not every No Bye player can
+  // play: exempt players rest only when unavoidable, and the round records
+  // who (TierArrangementInfo.exemptionOverrideIds).
+  allowExemptionRest?: boolean;
+}
+
+type Generated = { ok: true; round: TierRound } | { ok: false; reason: string; exemptionConflict: NoByeConflict };
+
+// Every automatic round goes through here: the No Bye feasibility check
+// first (so a conflict is reported, never silently resolved), then the
+// engine with Tier B performance from completed rounds.
+function generateInto(session: TierSession, roundNumber: number, ctx: GenerateContext): Generated {
+  const check = noByeFeasibility(session.players, session.settings.numberOfCourts);
+  if (!check.ok && !ctx.allowExemptionRest) return { ok: false, reason: check.conflict.message, exemptionConflict: check.conflict };
+  const completed = session.rounds.filter((r) => r.status === 'completed');
+  const lean = performanceLean(computeTierPerformance(session.players, completed, session.settings.scoreMode), session.players);
+  return {
+    ok: true,
+    round: generateTierRound({
+      players: session.players,
+      rounds: completed,
+      numberOfCourts: session.settings.numberOfCourts,
+      courtNumbers: session.settings.courtNumbers,
+      roundNumber,
+      rng: ctx.rng ?? Math.random,
+      nowMs: ctxNow(ctx),
+      arrangeOptions: ctx.arrangeOptions,
+      exemptionMode: check.ok ? 'strict' : 'relaxed',
+      leanOf: (id) => lean.get(id) ?? 0,
+    }),
+  };
+}
+
+function overrideNote(round: TierRound, session: TierSession): string {
+  const ids = round.arrangement?.exemptionOverrideIds ?? [];
+  return ids.length === 0 ? '' : ` No Bye not honoured this round (organiser confirmed): ${ids.map((id) => tierPlayerName(session, id)).join(', ')}.`;
 }
 
 function roundSummary(round: TierRound): string {
   return `${round.matches.length} court${round.matches.length === 1 ? '' : 's'}, ${round.restingPlayerIds.length} sitting out`;
 }
 
-export function startTierSession(session: TierSession, ctx: TierContext = {}): TierResult {
+export function startTierSession(session: TierSession, ctx: GenerateContext = {}): TierResult {
   if (ended(session)) return { ok: false, reason: SESSION_ENDED_REASON };
   if (session.started) return { ok: false, reason: 'The session has already started.' };
   const check = canStartTierSession(session);
   if (!check.ok) return check;
-  const round = generateInto(session, 1, ctx);
+  const generated = generateInto(session, 1, ctx);
+  if (!generated.ok) return generated;
+  const round = generated.round;
   let next: TierSession = { ...session, started: true, rounds: [round] };
   next = withEvent(next, ctx, 'session-started', `Session started with ${session.players.filter((p) => p.available).length} players on ${session.settings.numberOfCourts} courts.`);
-  next = withEvent(next, ctx, 'round-generated', `Round 1 generated: ${roundSummary(round)}.`, { roundNumber: 1 });
+  next = withEvent(next, ctx, 'round-generated', `Round 1 generated: ${roundSummary(round)}.${overrideNote(round, next)}`, { roundNumber: 1 });
   return { ok: true, session: next };
 }
 
 // Generates the next draft round. Refuses while a round is still open so a
 // double click can never create two rounds.
-export function generateNextTierRound(session: TierSession, ctx: TierContext = {}): TierResult {
+export function generateNextTierRound(session: TierSession, ctx: GenerateContext = {}): TierResult {
   if (ended(session)) return { ok: false, reason: SESSION_ENDED_REASON };
   if (!session.started) return { ok: false, reason: 'Start the session first.' };
   const open = openTierRound(session);
   if (open) return { ok: false, reason: `Round ${open.roundNumber} is still open.` };
   const roundNumber = nextRoundNumber(session);
-  const round = generateInto(session, roundNumber, ctx);
+  const generated = generateInto(session, roundNumber, ctx);
+  if (!generated.ok) return generated;
+  const round = generated.round;
   if (round.matches.length === 0) return { ok: false, reason: 'No valid match can be formed from the available players.' };
-  const next = withEvent({ ...session, rounds: [...session.rounds, round] }, ctx, 'round-generated', `Round ${roundNumber} generated: ${roundSummary(round)}.`, { roundNumber });
+  const next = withEvent({ ...session, rounds: [...session.rounds, round] }, ctx, 'round-generated', `Round ${roundNumber} generated: ${roundSummary(round)}.${overrideNote(round, session)}`, { roundNumber });
   return { ok: true, session: next };
 }
 
@@ -673,7 +732,9 @@ export function advanceTierRound(session: TierSession, roundId: string, ctx: Tie
     next = withEvent(next, ctx, 'round-completed', `Round ${round.roundNumber} completed.`, { roundNumber: round.roundNumber });
   }
   if (openTierRound(next)) return { ok: true, session: next };
-  const generated = generateNextTierRound(next, ctx);
+  // Never generated with relaxed exemptions implicitly: a conflict leaves
+  // the session with no open round and the organiser resolves it.
+  const generated = generateNextTierRound(next, { ...ctx, allowExemptionRest: false });
   if (!generated.ok) return { ok: true, session: next, message: generated.reason };
   return generated;
 }
@@ -686,7 +747,7 @@ const REGENERATE_ATTEMPTS = 12;
 // An active round needs `allowActive` (the UI confirms first). Retries with
 // new random draws until the result differs from the discarded round, when
 // any different valid arrangement exists.
-export function regenerateTierRound(session: TierSession, roundId: string, ctx: TierContext & { allowActive?: boolean } = {}): TierResult {
+export function regenerateTierRound(session: TierSession, roundId: string, ctx: GenerateContext & { allowActive?: boolean } = {}): TierResult {
   if (ended(session)) return { ok: false, reason: SESSION_ENDED_REASON };
   const round = session.rounds.find((r) => r.id === roundId);
   if (!round) return { ok: false, reason: 'Round not found.' };
@@ -696,10 +757,14 @@ export function regenerateTierRound(session: TierSession, roundId: string, ctx: 
   }
   if (round.status === 'active' && !ctx.allowActive) return { ok: false, reason: `Round ${round.roundNumber} has already started.` };
   const oldSignature = tierRoundSignature(round);
-  let fresh = generateInto(session, round.roundNumber, ctx);
+  const first = generateInto(session, round.roundNumber, ctx);
+  if (!first.ok) return first;
+  let fresh = first.round;
   let different = tierRoundSignature(fresh) !== oldSignature;
   for (let i = 1; i < REGENERATE_ATTEMPTS && !different; i++) {
-    fresh = generateInto(session, round.roundNumber, ctx);
+    const again = generateInto(session, round.roundNumber, ctx);
+    if (!again.ok) return again;
+    fresh = again.round;
     different = tierRoundSignature(fresh) !== oldSignature;
   }
   if (fresh.matches.length === 0) return { ok: false, reason: 'No valid match can be formed from the available players.' };
@@ -714,7 +779,7 @@ export function regenerateTierRound(session: TierSession, roundId: string, ctx: 
   const next = { ...session, rounds: session.rounds.map((r) => (r.id === roundId ? replacement : r)) };
   return {
     ok: true,
-    session: withEvent(next, ctx, 'round-regenerated', `Round ${round.roundNumber} regenerated: ${roundSummary(replacement)}.`, {
+    session: withEvent(next, ctx, 'round-regenerated', `Round ${round.roundNumber} regenerated: ${roundSummary(replacement)}.${round.manuallyAdjusted ? ' Manual changes were discarded.' : ''}${overrideNote(replacement, session)}`, {
       roundNumber: round.roundNumber,
       discarded: { matches: round.matches, restingPlayerIds: round.restingPlayerIds },
     }),
@@ -722,17 +787,37 @@ export function regenerateTierRound(session: TierSession, roundId: string, ctx: 
   };
 }
 
-export function swapTierPlayers(session: TierSession, roundId: string, playerAId: string, playerBId: string, ctx: TierContext = {}): TierResult {
+// Manual override: the organiser's change is applied as asked, even when it
+// breaks an automatic preference or the A/C rule (see planTierSwap). Putting
+// a No Bye player on rest needs `confirmRestExempt` (the UI asks first); it
+// applies to this round only and the player's setting is unchanged.
+export function swapTierPlayers(
+  session: TierSession,
+  roundId: string,
+  playerAId: string,
+  playerBId: string,
+  ctx: TierContext & { confirmRestExempt?: boolean } = {},
+): TierResult & { needsExemptConfirmation?: string[] } {
   if (ended(session)) return { ok: false, reason: SESSION_ENDED_REASON };
   const round = session.rounds.find((r) => r.id === roundId);
   if (!round) return { ok: false, reason: 'Round not found.' };
   const plan = planTierSwap(round, playerAId, playerBId, session.players);
   if (!plan.ok) return plan;
+  if (plan.restsExempt.length > 0 && !ctx.confirmRestExempt) {
+    const who = plan.restsExempt.map((id) => tierPlayerName(session, id)).join(', ');
+    return {
+      ok: false,
+      reason: `${who} ${plan.restsExempt.length === 1 ? 'has' : 'have'} No Bye turned on. Confirm to rest them this round only — the setting stays on for later rounds.`,
+      needsExemptConfirmation: plan.restsExempt,
+    };
+  }
   const next = { ...session, rounds: session.rounds.map((r) => (r.id === roundId ? plan.round : r)) };
   return {
     ok: true,
-    session: withEvent(next, ctx, 'swap', `Round ${round.roundNumber}: swapped ${plan.summary}.`, { roundNumber: round.roundNumber }),
-    message: `Swapped ${plan.summary}.`,
+    session: withEvent(next, ctx, 'swap', `Round ${round.roundNumber}: ${plan.kind === 'replace' ? 'replaced' : 'swapped'} ${plan.summary}.${plan.overrides.length > 0 ? ` Manual override: ${plan.overrides.join(' ')}` : ''}`, {
+      roundNumber: round.roundNumber,
+    }),
+    message: `${plan.kind === 'replace' ? 'Replaced' : 'Swapped'} ${plan.summary}.`,
   };
 }
 
@@ -761,6 +846,13 @@ export function openTierRoundIssues(session: TierSession): string[] {
   });
   if (changedTier.length > 0) {
     issues.push(`Tier changed since this round was generated: ${changedTier.map(([id]) => tierPlayerName(session, id)).join(', ')}.`);
+  }
+  // A No Bye player resting in the open round, unless the organiser chose
+  // that for this round (a confirmed manual rest, or Generate Anyway).
+  const accepted = new Set([...(open.manualRestIds ?? []), ...(open.arrangement?.exemptionOverrideIds ?? [])]);
+  const restingExempt = open.restingPlayerIds.filter((id) => !accepted.has(id) && session.players.find((p) => p.id === id)?.noByeExemption);
+  if (restingExempt.length > 0) {
+    issues.push(`${restingExempt.map((id) => tierPlayerName(session, id)).join(', ')} ${restingExempt.length === 1 ? 'has' : 'have'} No Bye on but ${restingExempt.length === 1 ? 'is' : 'are'} sitting out.`);
   }
   return issues;
 }

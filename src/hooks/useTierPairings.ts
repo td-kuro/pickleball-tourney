@@ -1,7 +1,9 @@
 import { useMemo } from 'react';
 import type { PlayerTier, TierScoreMode, TierSession } from '../types';
 import { computeTierLeaderboard, type ResultInput } from '../utils/tierLeaderboard';
-import { computeTierStats } from '../utils/tierPairings';
+import { computeTierStats, eligibleTierPlayers, matchPlayerIds } from '../utils/tierPairings';
+import { noByeFeasibility } from '../utils/tierExemptions';
+import { computeTierPerformance } from '../utils/tierPerformance';
 import {
   addTierPlayers,
   advanceTierRound,
@@ -23,6 +25,7 @@ import {
   resetTierSession,
   setTierCourts,
   setTierPlayerAvailability,
+  setTierPlayerNoBye,
   setTierPlayerTier,
   startTierRound,
   startTierSession,
@@ -69,6 +72,20 @@ export function useTierPairings() {
   const currentRound = openTierRound(session);
   const issues = useMemo(() => openTierRoundIssues(session), [session]);
   const leaderboard = useMemo(() => computeTierLeaderboard(session.players, session.rounds), [session.players, session.rounds]);
+  // Tier B performance exactly as the engine will use it for the next round.
+  const performance = useMemo(
+    () => computeTierPerformance(session.players, session.rounds, session.settings.scoreMode),
+    [session.players, session.rounds, session.settings.scoreMode],
+  );
+  // Live No Bye check for the next automatic round (current roster/courts).
+  const noByeCheck = useMemo(() => noByeFeasibility(session.players, session.settings.numberOfCourts), [session.players, session.settings.numberOfCourts]);
+  // Available players not in the open round — candidates for a direct
+  // replacement (late arrivals, players back from a break).
+  const notInRound = useMemo(() => {
+    if (!currentRound) return [];
+    const inRound = new Set([...currentRound.matches.flatMap(matchPlayerIds), ...currentRound.restingPlayerIds]);
+    return eligibleTierPlayers(session.players).filter((p) => !inRound.has(p.id));
+  }, [currentRound, session.players]);
 
   function apply(op: (s: TierSession) => TierResult): TierResult {
     const result = op(session);
@@ -92,22 +109,28 @@ export function useTierPairings() {
     finalStandings: session.finalStandings,
     stats,
     leaderboard,
+    performance,
+    noByeCheck,
+    notInRound,
     currentRound,
     issues,
     addPlayers: (entries: NewTierPlayer[]) => update((s) => addTierPlayers(s, entries)),
     renamePlayer: (id: string, name: string) => update((s) => renameTierPlayer(s, id, name)),
     setTier: (id: string, tier: PlayerTier) => update((s) => setTierPlayerTier(s, id, tier)),
     setAvailability: (id: string, available: boolean) => update((s) => setTierPlayerAvailability(s, id, available)),
+    setNoBye: (id: string, on: boolean) => update((s) => setTierPlayerNoBye(s, id, on)),
     removePlayer: (id: string) => apply((s) => removeTierPlayer(s, id)),
     removeAllPlayers: () => update(removeAllTierPlayers),
     setCourts: (courts: number) => update((s) => setTierCourts(s, courts)),
-    startSession: () => apply((s) => startTierSession(s)),
+    // allowExemptionRest: the organiser confirmed generating although not
+    // every No Bye player can play (see tierExemptions.ts).
+    startSession: (allowExemptionRest = false) => apply((s) => startTierSession(s, { allowExemptionRest })),
     startError: (() => {
       if (session.started) return null;
       const check = canStartTierSession(session);
       return check.ok ? null : check.reason;
     })(),
-    generateNext: () => apply((s) => generateNextTierRound(s)),
+    generateNext: (allowExemptionRest = false) => apply((s) => generateNextTierRound(s, { allowExemptionRest })),
     startRound: (roundId: string) => apply((s) => startTierRound(s, roundId)),
     nextRound: (roundId: string, allowMissingResults = false) => apply((s) => advanceTierRound(s, roundId, { allowMissingResults })),
     endSession: (allowMissingResults = false) => apply((s) => endTierSession(s, { allowMissingResults })),
@@ -116,8 +139,9 @@ export function useTierPairings() {
     recordResult: (roundId: string, matchId: string, input: ResultInput, correction = false) =>
       apply((s) => recordTierResult(s, roundId, matchId, input, { correction })),
     clearResult: (roundId: string, matchId: string, correction = false) => apply((s) => clearTierResult(s, roundId, matchId, { correction })),
-    regenerateRound: (roundId: string, allowActive: boolean) => apply((s) => regenerateTierRound(s, roundId, { allowActive })),
-    swapPlayers: (roundId: string, a: string, b: string) => apply((s) => swapTierPlayers(s, roundId, a, b)),
+    regenerateRound: (roundId: string, allowActive: boolean, allowExemptionRest = false) =>
+      apply((s) => regenerateTierRound(s, roundId, { allowActive, allowExemptionRest })),
+    swapPlayers: (roundId: string, a: string, b: string, confirmRestExempt = false) => apply((s) => swapTierPlayers(s, roundId, a, b, { confirmRestExempt })),
     reset: () => update(resetTierSession),
   };
 }

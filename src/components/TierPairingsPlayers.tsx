@@ -1,5 +1,9 @@
-import type { PlayerTier, TierPlayer, TierPlayerStats } from '../types';
+import type { PlayerTier, TierPlayer, TierPlayerStats, TierScoreMode } from '../types';
+import type { NoByeCheck } from '../utils/tierExemptions';
+import type { TierPerformance } from '../utils/tierPerformance';
 import type { NewTierPlayer } from '../utils/tierSession';
+import { TierNoByeConflict } from './TierNoByeConflict';
+import { TierPerformanceTable } from './TierPerformanceTable';
 import { TierPill } from './TierCourtCard';
 import { TierAddPlayers, TierPlayerBoard } from './TierPairingsSetup';
 
@@ -12,8 +16,13 @@ interface TierPairingsPlayersProps {
   onAddPlayers: (entries: NewTierPlayer[]) => void;
   onSetTier: (id: string, tier: PlayerTier) => void;
   onSetAvailability: (id: string, available: boolean) => void;
+  onSetNoBye: (id: string, on: boolean) => void;
   onRename: (id: string, name: string) => void;
   onRemove: (id: string) => void;
+  performance: Map<string, TierPerformance>;
+  scoreMode: TierScoreMode;
+  noByeCheck: NoByeCheck;
+  onGenerateAnyway: () => void;
 }
 
 // Live player management (tiers, availability, late arrivals) plus each
@@ -28,9 +37,18 @@ export function TierPairingsPlayers(props: TierPairingsPlayersProps) {
       <section className="card">
         <h2>Player Management</h2>
         <p className="hint">
-          Tier and availability changes are saved straight away and used for the next generated round. Completed rounds
-          and history are never changed. {props.hasOpenRound && 'To apply changes to the current draft round, use Regenerate Round.'}
+          Tier, availability and No Bye changes are saved straight away and used for the next generated round.
+          Completed rounds and history are never changed. {props.hasOpenRound && 'To apply changes to the current draft round, use Regenerate Round.'}
         </p>
+        {!props.noByeCheck.ok && (
+          <TierNoByeConflict
+            conflict={props.noByeCheck.conflict}
+            players={players}
+            action={props.hasOpenRound ? 'regenerate' : 'next'}
+            onTurnOff={(id) => props.onSetNoBye(id, false)}
+            onGenerateAnyway={!props.hasOpenRound && props.canGenerateNext ? props.onGenerateAnyway : undefined}
+          />
+        )}
         {!props.hasOpenRound && props.canGenerateNext && (
           <button type="button" className="cta-button" onClick={props.onGenerateNext}>
             Generate Next Round
@@ -42,10 +60,13 @@ export function TierPairingsPlayers(props: TierPairingsPlayersProps) {
           stats={stats}
           onSetTier={props.onSetTier}
           onSetAvailability={props.onSetAvailability}
+          onSetNoBye={props.onSetNoBye}
           onRename={props.onRename}
           onRemove={props.onRemove}
         />
       </section>
+
+      <TierPerformanceTable players={players} performance={props.performance} scoreMode={props.scoreMode} />
 
       <section className="card">
         <h2>Participation & Variety</h2>
@@ -74,6 +95,7 @@ export function TierPairingsPlayers(props: TierPairingsPlayersProps) {
                     <td>
                       {p.name}
                       {!p.available && <span className="tier-round-flag">out</span>}
+                      {p.noByeExemption && <span className="tier-round-flag tier-nobye-flag">No Bye</span>}
                     </td>
                     <td>
                       <TierPill tier={p.tier} />

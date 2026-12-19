@@ -25,7 +25,7 @@ export function TierScoreModePicker({ value, onChange, disabled }: { value: Tier
           </button>
         ))}
       </div>
-      <p className="hint">{SCORE_MODES.find((m) => m.mode === value)?.hint} Scores never affect tiers or who plays whom.</p>
+      <p className="hint">{SCORE_MODES.find((m) => m.mode === value)?.hint} Results never change anyone's tier; they only nudge where Inbetween (B) players are placed.</p>
     </div>
   );
 }

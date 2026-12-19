@@ -117,6 +117,10 @@ function bruteForceBestCost(tiers: PlayerTier[], history: PairHistory): Arrangem
     for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i];
     return false;
   };
+  const mixing = (q: number[]) => {
+    const t = q.map((i) => tiers[i]);
+    return t.some((x) => x !== 'B') ? t.filter((x) => x === 'B').length : 0;
+  };
   const courtBest = (q: number[]): number[] | null => {
     if (!isValidTierMix(q.map((i) => tiers[i]))) return null;
     let out: number[] | null = null;
@@ -136,6 +140,10 @@ function bruteForceBestCost(tiers: PlayerTier[], history: PairHistory): Arrangem
         (history.partnerLast(w, x) ? 1 : 0) + (history.partnerLast(y, z) ? 1 : 0),
         opp,
         oppLast,
+        // same-tier composition, then Tier B lean (neutral here: each B on
+        // an A or C court is 1 away from the all-B side), then balance.
+        mixing(q),
+        mixing(q),
         Math.abs(strength[tiers[w]] + strength[tiers[x]] - strength[tiers[y]] - strength[tiers[z]]),
       ];
       if (!out || less(cost, out)) out = cost;
@@ -161,7 +169,7 @@ function bruteForceBestCost(tiers: PlayerTier[], history: PairHistory): Arrangem
   };
   rec(
     Array.from({ length: n }, (_, i) => i),
-    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0],
   );
   return best;
 }
@@ -566,7 +574,10 @@ describe('Scenario I: manual swapping', () => {
     assertHardRules(current(s), s.players, 2);
   });
 
-  it('rejects swaps that would put A and C on one court', () => {
+  // Manual override: the organiser may put A and C players together. The
+  // swap is accepted, the court is marked as a manual override (so the
+  // automatic A/C check no longer reports it), and structure still holds.
+  it('accepts manual swaps that put A and C on one court, marked as an override', () => {
     const session = fixedSession();
     for (const [x, y] of [
       ['A1', 'C1'], // court ↔ court
@@ -574,8 +585,14 @@ describe('Scenario I: manual swapping', () => {
       ['B2', 'A4'], // A from rest onto a C court
     ]) {
       const result = swapTierPlayers(session, 'r1', x, y);
-      assert.equal(result.ok, false, `${x} ↔ ${y}`);
-      if (!result.ok) assert.match(result.reason, /Top \(A\) and Lower \(C\)/);
+      assert.equal(result.ok, true, `${x} ↔ ${y}`);
+      const round = current(ok(result));
+      const mixed = round.matches.filter((m) => !isValidTierMix(matchPlayerIds(m).map((id) => round.playerTiers[id])));
+      assert.ok(mixed.length > 0, `${x} ↔ ${y} creates an A/C court`);
+      for (const m of mixed) assert.equal(m.manualOverride, true);
+      assert.deepEqual(validateTierRound(round, session.players, 2), []);
+      const all = [...round.matches.flatMap(matchPlayerIds), ...round.restingPlayerIds];
+      assert.equal(new Set(all).size, all.length);
     }
   });
 

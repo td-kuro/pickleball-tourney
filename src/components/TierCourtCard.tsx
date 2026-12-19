@@ -63,6 +63,11 @@ export function TierCourtCard({ match, playersById, tierOf, onPlayerClick, selec
         <span className="tier-court-number">{matchCourtLabel(match)}</span>
         <span className="tier-court-label">
           {courtTierLabel(tiers)}
+          {match.manualOverride && (
+            <span className="tier-manual-badge" title="Set by the organiser — automatic tier rules are not applied to this match">
+              Manual
+            </span>
+          )}
           {needsResult && <span className="tier-result-needed">Result needed</span>}
         </span>
       </header>

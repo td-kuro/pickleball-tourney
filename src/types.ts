@@ -1234,6 +1234,10 @@ export interface TierPlayer {
   // Removed mid-session after already appearing in a round: hidden from
   // management and never assigned, but kept so old rounds still show names.
   removed?: boolean;
+  // No Bye / Always Play: the automatic engine never rests them while a
+  // valid allocation exists (see utils/tierExemptions.ts). Absent = off, so
+  // older saves load unchanged. Only the organiser turns it on or off.
+  noByeExemption?: boolean;
 }
 
 export interface TierMatch {
@@ -1250,6 +1254,10 @@ export interface TierMatch {
   // The single source of truth for results — the leaderboard is derived
   // from these. Absent = not recorded (never treated as a loss or draw).
   result?: TierMatchResult;
+  // Set when the organiser changed this match by hand. Automatic tier rules
+  // (A/C separation, same-tier preference) are not enforced or reported on
+  // it — the organiser's choice stands. Structural rules still apply.
+  manualOverride?: boolean;
 }
 
 // Tier-Based Pairings' own scoring setting. Separate from the shared
@@ -1290,6 +1298,9 @@ export interface TierRound {
   // How many times this round was regenerated before it was played.
   regenerationCount: number;
   manuallyAdjusted: boolean;
+  // No Bye players the organiser deliberately put on rest for this round
+  // only (after a confirmation). Their exemption setting is unchanged.
+  manualRestIds?: string[];
   // Search outcome — see TierArrangementInfo. Surfaced in the UI so the
   // app never claims a proven optimum it didn't prove.
   arrangement?: TierArrangementInfo;
@@ -1304,6 +1315,9 @@ export interface TierArrangementInfo {
   // Players who had to sit out only because of the A/C rule (there were
   // enough players for more courts, but not in a valid tier mix).
   tierLimitedSitOuts: number;
+  // No Bye players resting because the organiser chose to generate anyway
+  // when their exemptions could not all be honoured.
+  exemptionOverrideIds?: string[];
 }
 
 export interface TierSettings {
@@ -1331,6 +1345,7 @@ export type TierEventType =
   | 'result-corrected'
   | 'result-cleared'
   | 'session-ended'
+  | 'no-bye-changed'
   | 'swap';
 
 export interface TierEvent {

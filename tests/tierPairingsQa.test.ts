@@ -88,7 +88,9 @@ function assertRoundInvariant(round: TierRound, session: TierSession) {
   assert.equal(new Set(ids).size, ids.length, `round ${round.roundNumber}: duplicate player`);
   for (const m of round.matches) {
     assert.equal(new Set(matchPlayerIds(m)).size, 4, `round ${round.roundNumber}: court ${m.courtNumber} not 4 unique`);
-    assert.ok(isValidTierMix(matchPlayerIds(m).map((id) => round.playerTiers[id])), `round ${round.roundNumber}: A/C violation`);
+    // A/C separation is an automatic rule; an organiser's manual override
+    // may mix them on purpose (structural rules above still hold).
+    if (!m.manualOverride) assert.ok(isValidTierMix(matchPlayerIds(m).map((id) => round.playerTiers[id])), `round ${round.roundNumber}: A/C violation`);
   }
   assert.ok(round.matches.length <= round.courtsAtGeneration, 'too many courts');
   void session;
@@ -175,8 +177,10 @@ describe('QA: tier restriction', () => {
             assertFreshRound(open(s), s);
           }
         }
-        // Random swap attempts: a successful one must leave the round valid
-        // against the live roster on the touched courts.
+        // Random swap attempts (manual overrides): a successful one must
+        // leave the round structurally valid, and any A/C court it creates
+        // must be marked as the organiser's override — never presented as
+        // an automatic match.
         for (let k = 0; k < 4; k++) {
           const cur = open(s);
           const ids = [...cur.matches.flatMap(matchPlayerIds), ...cur.restingPlayerIds];
@@ -189,7 +193,9 @@ describe('QA: tier restriction', () => {
             const byId = new Map(s.players.map((p) => [p.id, p]));
             for (const m of after.matches) {
               if (!matchPlayerIds(m).includes(x) && !matchPlayerIds(m).includes(y)) continue;
-              assert.ok(isValidTierMix(matchPlayerIds(m).map((id) => byId.get(id)!.tier)), 'swap produced A/C');
+              assert.equal(m.manualOverride, true, 'a swapped court is marked as a manual override');
+              assert.equal(new Set(matchPlayerIds(m)).size, 4);
+              for (const id of matchPlayerIds(m)) assert.ok(byId.has(id));
             }
           }
         }
@@ -450,12 +456,18 @@ describe('QA: partner and opponent rotation (20+ rounds)', () => {
       // partners they can legally play with. Check that each player's
       // partner count never exceeds 1 while unused eligible partners remain
       // — measured per player as: repeats ≤ partnerships beyond the pool.
+      // Mixed pools allow one more: same-tier preference (spec priority 5,
+      // below partner variety per round) keeps A and C players with their
+      // own tier when that costs no repeat in the round being generated, so
+      // they use up their same-tier partners sooner than a tier-blind
+      // engine would. Single-tier pools keep the original tolerance.
       for (const st of rep.stats.values()) {
         const tier = rep.s.players.find((p) => p.id === st.playerId)!.tier;
         const eligiblePartners = rep.s.players.filter((p) => p.id !== st.playerId && isValidTierMix([tier, p.tier])).length;
         const partnerships = st.roundsPlayed;
         const unique = Object.keys(st.partnerHistory).length;
-        assert.ok(unique >= Math.min(eligiblePartners, partnerships) - 2, `${label} ${st.playerId}: ${unique} unique partners from ${partnerships} games (${eligiblePartners} eligible)`);
+        const tolerance = label.startsWith('mixed') ? 3 : 2;
+        assert.ok(unique >= Math.min(eligiblePartners, partnerships) - tolerance, `${label} ${st.playerId}: ${unique} unique partners from ${partnerships} games (${eligiblePartners} eligible)`);
         const counts = Object.values(st.partnerHistory);
         assert.ok(Math.max(...counts) - Math.min(...counts) <= 2, `${label} ${st.playerId} partner spread ${counts}`);
       }

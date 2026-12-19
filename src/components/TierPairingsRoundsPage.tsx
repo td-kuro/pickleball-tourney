@@ -4,6 +4,8 @@ import { useLocalStorage } from '../hooks/useLocalStorage';
 import type { ResultInput } from '../utils/tierLeaderboard';
 import { matchCourtLabel, planTierSwap, validateTierRound } from '../utils/tierPairings';
 import { scoreModeLabel, type TierResult } from '../utils/tierSession';
+import type { NoByeCheck } from '../utils/tierExemptions';
+import { TierNoByeConflict } from './TierNoByeConflict';
 import { TierCourtCard, TierPill } from './TierCourtCard';
 import { CourtNumberChangeControl } from './CourtNumberChangeControl';
 import { TierScoreModePicker } from './TierScoreModePicker';
@@ -26,8 +28,13 @@ interface TierPairingsRoundsPageProps {
   onSetScoreMode: (mode: TierScoreMode) => TierResult;
   onSetCourtNumbers: (courtNumbers: number[], applyToOpen: boolean) => TierResult;
   onShowLeaderboard: () => void;
-  onRegenerate: (roundId: string, allowActive: boolean) => TierResult;
-  onSwap: (roundId: string, a: string, b: string) => TierResult;
+  onRegenerate: (roundId: string, allowActive: boolean, allowExemptionRest?: boolean) => TierResult;
+  onSwap: (roundId: string, a: string, b: string, confirmRestExempt?: boolean) => TierResult;
+  onGenerateNext: (allowExemptionRest?: boolean) => TierResult;
+  onSetNoBye: (id: string, on: boolean) => void;
+  noByeCheck: NoByeCheck;
+  // Available players who are not in the open round (direct replacement).
+  notInRound: TierPlayer[];
   onManagePlayers: () => void;
   onFlash: (messages: string[]) => void;
 }
@@ -42,9 +49,12 @@ function statusLabel(round: TierRound): string {
 // out with their sit-out counts, and the round controls. Reads the saved
 // round as-is — nothing is generated for display.
 //
-// Swap: tap a name (court or sitting out), tap a second name, check the
-// preview, Confirm. The preview runs the same validation as the swap itself,
-// so an A/C mix or an unavailable player is refused before confirming.
+// Manual override: tap a name (court, sitting out, or not in this round),
+// tap a second name, check the preview, Confirm. The organiser's choice
+// wins over every automatic rule (an A/C court is allowed and flagged in
+// the preview); only data integrity is enforced — an unavailable player,
+// a court with a recorded result or a completed round is refused before
+// confirming. Resting a No Bye player asks for confirmation first.
 export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
   const { round, players, stats, numberOfCourts, issues, scoreMode } = props;
   // The selection is tied to the round it was made in, so Next Round /
@@ -92,10 +102,35 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
   }
 
   if (!round) {
+    const check = props.noByeCheck;
     return (
       <section className="card">
         <h2>Current Round</h2>
-        <p className="empty-state">No round is open. Check that enough players are available, then generate the next round from Players.</p>
+        <p className="empty-state">No round is open.</p>
+        {!check.ok ? (
+          <TierNoByeConflict
+            conflict={check.conflict}
+            players={players}
+            action="next"
+            onTurnOff={(id) => props.onSetNoBye(id, false)}
+            onGenerateAnyway={() => {
+              const result = props.onGenerateNext(true);
+              if (!result.ok) props.onFlash([result.reason]);
+            }}
+            onManagePlayers={props.onManagePlayers}
+          />
+        ) : (
+          <button
+            type="button"
+            className="cta-button"
+            onClick={() => {
+              const result = props.onGenerateNext(false);
+              if (!result.ok) props.onFlash([result.reason]);
+            }}
+          >
+            Generate Next Round
+          </button>
+        )}
       </section>
     );
   }
@@ -114,6 +149,7 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
   );
   const scoring = scoreMode !== 'none';
   const recorded = openRound.matches.filter((m) => m.result).length;
+  const info = openRound.arrangement;
 
   function pick(id: string) {
     setSelected((prev) => {
@@ -129,11 +165,12 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
     else if (success) props.onFlash([success]);
   }
 
-  function handleRegenerate() {
+  function handleRegenerate(allowExemptionRest = false) {
     const isActive = openRound.status === 'active';
-    if (isActive && !window.confirm(`Round ${openRound.roundNumber} has already started. Regenerate it anyway? Players will need to move to new courts.`)) return;
-    if (!isActive && openRound.manuallyAdjusted && !window.confirm('This round has manual swaps. Regenerating replaces them. Continue?')) return;
-    report(props.onRegenerate(openRound.id, isActive), `Round ${openRound.roundNumber} regenerated.`);
+    const manualNote = openRound.manuallyAdjusted ? ' Your manual changes to this round will be discarded.' : '';
+    if (isActive && !window.confirm(`Round ${openRound.roundNumber} has already started. Regenerate it anyway? Players will need to move to new courts.${manualNote}`)) return;
+    if (!isActive && openRound.manuallyAdjusted && !window.confirm(`This round has manual changes. Regenerating discards them and builds a new automatic round. Continue?`)) return;
+    report(props.onRegenerate(openRound.id, isActive, allowExemptionRest), `Round ${openRound.roundNumber} regenerated.`);
   }
 
   // Next Round / End Session with unrecorded matches: ask, then carry on
@@ -165,13 +202,25 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
 
   function handleConfirmSwap() {
     if (!preview?.ok) return;
-    const result = props.onSwap(openRound.id, selected[0], selected[1]);
+    let confirmRest = false;
+    if (preview.restsExempt.length > 0) {
+      const who = preview.restsExempt.map(nameOf).join(', ');
+      if (
+        !window.confirm(
+          `${who} ${preview.restsExempt.length === 1 ? 'has' : 'have'} No Bye turned on. Rest ${preview.restsExempt.length === 1 ? 'them' : 'them all'} this round anyway? The No Bye setting stays on for later rounds.`,
+        )
+      ) {
+        return;
+      }
+      confirmRest = true;
+    }
+    const result = props.onSwap(openRound.id, selected[0], selected[1], confirmRest);
     report(result);
     if (result.ok) setSelected([]);
   }
 
   const restingSorted = [...openRound.restingPlayerIds].sort((a, b) => (playersById.get(a)?.name ?? '').localeCompare(playersById.get(b)?.name ?? ''));
-  const info = openRound.arrangement;
+  const exemptRested = new Set([...(openRound.manualRestIds ?? []), ...(info?.exemptionOverrideIds ?? [])]);
   const nameOf = (id: string) => playersById.get(id)?.name ?? 'Unknown';
 
   return (
@@ -216,8 +265,23 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
                 : '.'}{' '}
             {info.method === 'exhaustive' ? 'Pairings: best of every arrangement.' : 'Pairings: best found by search.'}
             {openRound.regenerationCount > 0 && ` Regenerated ${openRound.regenerationCount}×.`}
-            {openRound.manuallyAdjusted && ' Includes manual swaps.'}
+            {openRound.manuallyAdjusted && ' Includes manual changes (marked Manual) — they are kept until you regenerate.'}
           </p>
+        )}
+        {info?.exemptionOverrideIds && info.exemptionOverrideIds.length > 0 && (
+          <p className="hint tier-override-note">
+            No Bye not honoured this round (you chose to generate anyway): {info.exemptionOverrideIds.map(nameOf).join(', ')}.
+          </p>
+        )}
+        {openRound.status === 'draft' && !props.noByeCheck.ok && (
+          <TierNoByeConflict
+            conflict={props.noByeCheck.conflict}
+            players={players}
+            action="regenerate"
+            onTurnOff={(id) => props.onSetNoBye(id, false)}
+            onGenerateAnyway={() => guarded(() => handleRegenerate(true))}
+            onManagePlayers={props.onManagePlayers}
+          />
         )}
         {scoring && (
           <p className={recorded < openRound.matches.length && openRound.status === 'active' ? 'hint tier-results-progress pending' : 'hint tier-results-progress'}>
@@ -246,7 +310,7 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
         )}
 
         <p className="hint tier-swap-hint">
-          {selected.length === 0 && 'Tap two players (on a court or sitting out) to swap them.'}
+          {selected.length === 0 && 'Tap two players (on a court, sitting out, or not in this round) to swap or replace them. Your changes override the automatic tier rules.'}
           {selected.length === 1 && `Selected ${nameOf(selected[0])} — tap another player to swap with. Esc to cancel.`}
         </p>
 
@@ -254,7 +318,18 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
           <div className={preview.ok ? 'tier-swap-preview' : 'tier-swap-preview invalid'} role="status">
             {preview.ok ? (
               <>
-                <p className="tier-swap-summary">Swap {preview.summary}</p>
+                <p className="tier-swap-summary">
+                  {preview.kind === 'replace' ? 'Replace' : 'Swap'} {preview.summary}
+                </p>
+                {preview.overrides.length > 0 && (
+                  <div className="tier-override-list">
+                    {preview.overrides.map((line) => (
+                      <p key={line} className="hint">
+                        Manual override: {line}
+                      </p>
+                    ))}
+                  </div>
+                )}
                 <div className="tier-swap-diff">
                   <div>
                     <strong>Before</strong>
@@ -280,7 +355,7 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
             <div className="tier-swap-actions">
               {preview.ok && (
                 <button type="button" className="cta-button" onClick={handleConfirmSwap}>
-                  Confirm Swap
+                  Confirm {preview.kind === 'replace' ? 'Replacement' : 'Swap'}
                 </button>
               )}
               <button type="button" className="secondary" onClick={() => setSelected([])}>
@@ -336,6 +411,9 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
                   >
                     <span className="tier-player-name">{nameOf(id)}</span>
                     <TierPill tier={liveTier(id)} />
+                    {playersById.get(id)?.noByeExemption && (
+                      <span className="tier-round-flag tier-nobye-flag">{exemptRested.has(id) ? 'No Bye · rested by you' : 'No Bye'}</span>
+                    )}
                     <span className="tier-resting-meta">
                       Sat out {s?.roundsSatOut ?? 0}× before
                       {runIfRested > 1 && <strong className="tier-consecutive"> · {runIfRested} in a row</strong>}
@@ -345,6 +423,28 @@ export function TierPairingsRoundsPage(props: TierPairingsRoundsPageProps) {
               );
             })}
           </ul>
+        )}
+
+        {props.notInRound.length > 0 && (
+          <>
+            <h3 className="tier-sitting-heading">Not in this round ({props.notInRound.length})</h3>
+            <p className="hint">Available but not assigned (e.g. arrived late). Tap one, then a player on a court, to replace them.</p>
+            <ul className="tier-resting-list">
+              {props.notInRound.map((p) => (
+                <li key={p.id}>
+                  <button
+                    type="button"
+                    className={selected.includes(p.id) ? 'tier-resting-chip tier-absent-chip selected' : 'tier-resting-chip tier-absent-chip'}
+                    onClick={() => pick(p.id)}
+                    aria-pressed={selected.includes(p.id)}
+                  >
+                    <span className="tier-player-name">{p.name}</span>
+                    <TierPill tier={p.tier} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </section>
 

@@ -909,3 +909,152 @@ p.tier-result-missing {
   font-size: 20px;
   min-height: 60px;
 }
+
+/* --- No Bye, manual overrides, Tier B performance --- */
+
+:root {
+  /* Organiser overrides: violet, so it can't be mistaken for a tier colour
+     (A amber, B blue, C green) or an error (red). */
+  --tier-manual: #6b3fa0;
+  --tier-manual-bg: #f1eafa;
+  --tier-manual-border: #b99ae0;
+}
+
+:root[data-theme='dark'] {
+  --tier-manual: #d4b8ff;
+  --tier-manual-bg: rgba(180, 140, 255, 0.14);
+  --tier-manual-border: rgba(180, 140, 255, 0.5);
+}
+
+.tier-nobye-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px dashed var(--border);
+  cursor: pointer;
+}
+
+.tier-nobye-toggle.on {
+  border-style: solid;
+  border-color: var(--tier-manual-border);
+  background: var(--tier-manual-bg);
+  color: var(--tier-manual);
+  font-weight: 600;
+}
+
+.tier-nobye-toggle input,
+.tier-available-toggle input {
+  width: 18px;
+  height: 18px;
+}
+
+.tier-round-flag.tier-nobye-flag {
+  border-color: var(--tier-manual-border);
+  color: var(--tier-manual);
+}
+
+.tier-manual-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px dashed var(--tier-manual-border);
+  background: var(--tier-manual-bg);
+  color: var(--tier-manual);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.tier-nobye-conflict {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 2px solid var(--tier-danger);
+  background: var(--tier-danger-bg);
+}
+
+.tier-nobye-title {
+  margin: 0 0 4px;
+  font-weight: 700;
+  color: var(--tier-danger);
+}
+
+.tier-nobye-affected {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tier-nobye-affected li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tier-nobye-affected button,
+.tier-nobye-actions button {
+  min-height: 40px;
+}
+
+.tier-nobye-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tier-override-list {
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--tier-manual-border);
+  background: var(--tier-manual-bg);
+  border-radius: 6px;
+}
+
+.tier-override-list .hint,
+.tier-override-note {
+  color: var(--tier-manual);
+  margin: 2px 0;
+}
+
+.tier-absent-chip {
+  border-style: dashed;
+}
+
+/* Performance indicators are outlined text with an arrow, never a filled
+   pill, so they don't read as a tier. */
+.tier-perf-band {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 13px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.tier-perf-higher {
+  font-weight: 600;
+}
+
+.tier-perf-lower,
+.tier-perf-unranked {
+  color: var(--text);
+}
+
+@media (max-width: 480px) {
+  .tier-nobye-actions button {
+    flex: 1 1 100%;
+  }
+}
