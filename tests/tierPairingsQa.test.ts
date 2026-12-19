@@ -453,21 +453,27 @@ describe('QA: partner and opponent rotation (20+ rounds)', () => {
       const rep = rotationReport(a, b, c, courts, 20, a + b * 3 + c * 7);
       const n = a + b + c;
       // A partner repeat is forced only once a player has run out of new
-      // partners they can legally play with. Check that each player's
-      // partner count never exceeds 1 while unused eligible partners remain
-      // — measured per player as: repeats ≤ partnerships beyond the pool.
-      // Mixed pools allow one more: same-tier preference (spec priority 5,
-      // below partner variety per round) keeps A and C players with their
-      // own tier when that costs no repeat in the round being generated, so
-      // they use up their same-tier partners sooner than a tier-blind
-      // engine would. Single-tier pools keep the original tolerance.
+      // partners. Single-tier pools: measured against everyone they can
+      // legally play with. Mixed pools: players stay with their own tier
+      // until its novelty is exhausted (strict same-tier priority), so it is
+      // measured against their same-tier peers and same-tier partnerships —
+      // a tier-blind count would reward the early mixing the engine avoids.
+      const tierOf = new Map(rep.s.players.map((p) => [p.id, p.tier]));
       for (const st of rep.stats.values()) {
-        const tier = rep.s.players.find((p) => p.id === st.playerId)!.tier;
+        const tier = tierOf.get(st.playerId)!;
+        if (label.startsWith('mixed')) {
+          const peers = rep.s.players.filter((p) => p.id !== st.playerId && p.tier === tier).length;
+          const same = Object.entries(st.partnerHistory).filter(([id]) => tierOf.get(id) === tier);
+          const sameGames = same.reduce((n, [, c]) => n + c, 0);
+          assert.ok(same.length >= Math.min(peers, sameGames) - 1, `${label} ${st.playerId}: ${same.length} unique same-tier partners from ${sameGames} same-tier games (${peers} peers)`);
+          const counts = same.map(([, c]) => c);
+          if (counts.length > 0) assert.ok(Math.max(...counts) - Math.min(...counts) <= 2, `${label} ${st.playerId} same-tier partner spread ${counts}`);
+          continue;
+        }
         const eligiblePartners = rep.s.players.filter((p) => p.id !== st.playerId && isValidTierMix([tier, p.tier])).length;
         const partnerships = st.roundsPlayed;
         const unique = Object.keys(st.partnerHistory).length;
-        const tolerance = label.startsWith('mixed') ? 3 : 2;
-        assert.ok(unique >= Math.min(eligiblePartners, partnerships) - tolerance, `${label} ${st.playerId}: ${unique} unique partners from ${partnerships} games (${eligiblePartners} eligible)`);
+        assert.ok(unique >= Math.min(eligiblePartners, partnerships) - 2, `${label} ${st.playerId}: ${unique} unique partners from ${partnerships} games (${eligiblePartners} eligible)`);
         const counts = Object.values(st.partnerHistory);
         assert.ok(Math.max(...counts) - Math.min(...counts) <= 2, `${label} ${st.playerId} partner spread ${counts}`);
       }

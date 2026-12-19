@@ -182,11 +182,12 @@ describe('Group A: same-tier pairing priority', () => {
 
   it('never trades a court for tier purity (non-greedy allocation)', () => {
     // 5 A need two Top-side courts (3 B complete them); spending a B on the
-    // C court greedily would lose a court.
+    // C court greedily would lose a court. Of the two ways to seat them,
+    // AAAA + ABBB keeps one all-A court (AAAB + AABB has none), so it wins.
     const players = roster(5, 3, 4);
     const round = open(start(players, 3, { rng: seededRandom(3), now: 0 }));
     assert.equal(round.matches.length, 3);
-    assert.deepEqual(composition(round), ['AAAB', 'AABB', 'CCCC']);
+    assert.deepEqual(composition(round), ['AAAA', 'ABBB', 'CCCC']);
     // 6 A / 10 B / 8 C with only 5 courts: still 5 full courts.
     const r2 = open(start(roster(6, 10, 8), 5, { rng: seededRandom(4), now: 0 }));
     assert.equal(r2.matches.length, 5);
@@ -238,7 +239,7 @@ describe('Group B: Tier B performance', () => {
         const courtOf = (id: string) => result.courts.find((q) => q.map((i) => ids[i]).includes(id))!.map((i) => ids[i]);
         assert.ok(courtOf('Bhi').includes('A1'), `${method} seed ${seed}`);
         assert.ok(courtOf('Blo').includes('C1'), `${method} seed ${seed}`);
-        assert.equal(result.cost[5], 0, 'lean cost is zero when everyone is on their side');
+        assert.equal(result.cost[12], 0, 'lean cost (level 12) is zero when everyone is on their side');
       }
     }
   });
